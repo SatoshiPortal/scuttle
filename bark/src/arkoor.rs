@@ -10,7 +10,7 @@ use ark::{ProtocolEncoding, VtxoPolicy};
 use ark::arkoor::ArkoorDestination;
 use ark::arkoor::package::{ArkoorPackageBuilder, ArkoorPackageCosignResponse};
 use ark::vtxo::{Full, Vtxo, VtxoId};
-use server_rpc::{protos, ServerConnection};
+use server_rpc::{protos, ServerConnection, MAX_NB_MAILBOX_ARKOOR_VTXOS};
 
 use crate::{VtxoDelivery, Wallet, WalletVtxo};
 use crate::actions::DriveMode;
@@ -105,17 +105,22 @@ pub(crate) async fn post_arkoor_to_mailboxes(
 	let mut failures: Vec<String> = Vec::new();
 	for method in delivery {
 		let VtxoDelivery::ServerMailbox { blinded_id } = method else { continue };
-		let req = protos::mailbox_server::PostArkoorMessageRequest {
-			blinded_id: blinded_id.as_ref().to_vec(),
-			vtxos: serialized.clone(),
-		};
-		match srv.mailbox_client.post_arkoor_message(req).await {
-			Ok(_) => any_succeeded = true,
-			Err(e) => {
+		let mut all_chunks_ok = true;
+		for chunk in serialized.chunks(MAX_NB_MAILBOX_ARKOOR_VTXOS) {
+			let req = protos::mailbox_server::PostArkoorMessageRequest {
+				blinded_id: blinded_id.as_ref().to_vec(),
+				vtxos: chunk.to_vec(),
+			};
+			if let Err(e) = srv.mailbox_client.post_arkoor_message(req).await {
 				let reason = format!("{:#}", e);
 				error!("failed to post arkoor vtxos to mailbox: {}", reason);
 				failures.push(reason);
-			},
+				all_chunks_ok = false;
+				break;
+			}
+		}
+		if all_chunks_ok {
+			any_succeeded = true;
 		}
 	}
 
