@@ -213,6 +213,17 @@
 					];
 				};
 
+				posPackages = import ./nix/package-pos.nix {
+					pkgs = releasePkgs;
+					inherit lib craneLib;
+					gitHash = self.rev or self.dirtyRev or "unknown";
+					targets = [
+						"x86_64-unknown-linux-gnu"
+						"x86_64-unknown-linux-musl"
+						"aarch64-apple-darwin"
+					];
+				};
+
 				serverPackages = import ./nix/package-server.nix {
 					pkgs = releasePkgs;
 					inherit lib craneLib;
@@ -246,8 +257,13 @@
 					bark-web-dist = barkWebDist;
 
 					"slog-tools" = slog-tools;
+
+					# Release artifacts keyed by target triple.
+					bark-pos-x86_64-unknown-linux-gnu  = posPackages.x86_64-unknown-linux-gnu;
+					bark-pos-x86_64-unknown-linux-musl = posPackages.x86_64-unknown-linux-musl;
+					bark-pos-web = posPackages.webDist;
 				}
-				# `bark` and `bark-server` build for the current system. Only
+				# `bark`, `bark-server`, and `bark-pos` build for the current system. Only
 				# defined when the host triple is one of the packaged targets.
 				# Elsewhere nix fails with a clear "does not provide attribute" error.
 				// lib.optionalAttrs (builtins.hasAttr hostRustTarget barkPackages) {
@@ -255,6 +271,9 @@
 				}
 				// lib.optionalAttrs (builtins.hasAttr hostRustTarget serverPackages) {
 					bark-server = serverPackages.${hostRustTarget};
+				}
+				// lib.optionalAttrs (builtins.hasAttr hostRustTarget posPackages) {
+					bark-pos = posPackages.${hostRustTarget};
 				};
 
 				# for `nix run` support
@@ -270,6 +289,8 @@
 				} // lib.optionalAttrs (builtins.hasAttr hostRustTarget serverPackages) {
 					captaind  = mkApp serverPackages.${hostRustTarget} "captaind";
 					watchmand = mkApp serverPackages.${hostRustTarget} "watchmand";
+				} // lib.optionalAttrs (builtins.hasAttr hostRustTarget posPackages) {
+					posd = mkApp posPackages.${hostRustTarget} "posd";
 				};
 
 				# NB each of our shell files exposes a `env` and a `shell` which respectively
