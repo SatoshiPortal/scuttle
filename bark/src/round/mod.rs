@@ -3167,6 +3167,20 @@ mod test {
 		check(&part, &vtxos, &ark_info, None, 98_961).expect_err("no room for an exit");
 		check(&part, &vtxos, &ark_info, Some(BlockHeight::new(101_000)), 98_960)
 			.expect_err("the tree expires at the scheduled height");
+
+		// A forged chain_anchor.txid must fail validation before leaf cosigning.
+		let mut forged_bytes = vtxos[0].serialize();
+		let anchor_bytes = vtxos[0].chain_anchor().txid.to_byte_array();
+		let pos = forged_bytes.windows(32).position(|w| w == anchor_bytes)
+			.expect("serialized vtxo contains anchor txid");
+		forged_bytes[pos] ^= 0xff;
+		let forged = Vtxo::<Full>::deserialize(&forged_bytes).unwrap();
+		assert_ne!(forged.chain_anchor().txid, funding_tx.compute_txid());
+		assert!(forged.validate_unsigned(&funding_tx).is_err());
+		assert!(forged.validate(&funding_tx).is_err());
+		let forged_set = [forged, vtxos[1].clone()];
+		check(&part, &forged_set, &ark_info, None, 98_960)
+			.expect_err("forged chain_anchor.txid must be rejected");
 	}
 
 	#[test]
