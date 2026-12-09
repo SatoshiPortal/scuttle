@@ -19,7 +19,7 @@ use bitcoin_ext::rpc::BitcoinAsyncRpcExt;
 use crate::SECP;
 use crate::bitcoind as bcd;
 use crate::database::board::{self, BoardRegistration, BoardTrust};
-use crate::error::{unavailable, ContextExt};
+use crate::error::ContextExt;
 use crate::telemetry;
 
 sha256t_hash_newtype! {
@@ -123,6 +123,7 @@ impl crate::Server {
 		params: UncheckedBoardParams,
 		user_pub_nonce: musig::PublicNonce,
 		user_partial_sig: musig::PartialSignature,
+		owner: Option<(BlindedMailboxIdentifier, BoardRegisterAttestation)>,
 	) -> anyhow::Result<BoardCosign> {
 		// Take the session out first, so a refused request uses it up too.
 		let session = {
@@ -141,6 +142,19 @@ impl crate::Server {
 		let tip = self.chain_tip().height;
 		let exit_sig = params.server_cosign(session, tip, &user_pub_nonce, &user_partial_sig)
 			.badarg("board cosign refused")?;
+		if self.config.expiry_payouts {
+			let (blinded, attestation) = owner.badarg("board requires a signed payout mailbox")?;
+			let root = params.build_server_vtxos(exit_sig, blinded, &attestation)
+				.badarg("invalid board payout binding")?.into_iter()
+				.find(|v| v.point() == params.utxo()).context("board funding root missing")?;
+			let mailbox = self.unblind_mailbox_id(blinded, params.user_pubkey()).badarg("invalid board mailbox")?;
+			self.db.write(async |t| {
+				t.record_board_owner(
+					root, params.exit_txid(), params.user_pubkey(),
+					mailbox.as_pubkey(), params.ephemeral_server_pubkey(), None,
+				).await
+			}).await?;
+		}
 		let attestation = CosignAttestation::new(params.utxo(), self.server_key.leak_ref());
 
 		info!("Cosigned board for utxo {}", params.utxo());
@@ -171,10 +185,18 @@ impl crate::Server {
 		}
 
 		CosignAttestation::verify(&cosign_attestation, utxo, self.server_pubkey)?;
-		params.build_server_vtxos(exit_sig, blinded_mailbox_id, &register_attestation)
+		let board_vtxos = params.build_server_vtxos(exit_sig, blinded_mailbox_id, &register_attestation)
 			.badarg("invalid board registration")?;
 
 		// A retry of a registered board needs no bitcoind lookups.
+		if self.config.expiry_payouts {
+			let mailbox = self.unblind_mailbox_id(blinded_mailbox_id, params.user_pubkey())
+				.badarg("invalid blinded mailbox id")?;
+			let bound = self.db.read(async |t| t.board_owner_mailbox(
+				utxo, &params.funding_txout().script_pubkey, params.user_pubkey(),
+			).await).await?;
+			if mailbox.as_pubkey() != bound { return badarg!("board payout mailbox changed"); }
+		}
 		if let Some(trust) = self.db.read(async |t| board::get_board_trust(t, utxo).await).await? {
 			return Ok(trust);
 		}
@@ -214,6 +236,16 @@ impl crate::Server {
 			.context("failed to deserialize funding transaction")?;
 		self.check_board_blocklist(&funding_tx, utxo).await?;
 
+		let funding_height = match tx_info.blockhash {
+			Some(hash) => {
+				let header: GetBlockHeaderResult = self.bitcoind.call_raw(
+					"getblockheader", &[bcd::json_arg(hash)?, true.into()],
+				).await?;
+				Some(BlockHeight::new(u32::try_from(header.height).context("funding height overflow")?))
+			},
+			None => None,
+		};
+
 		let unblinded_mailbox_id = self.unblind_mailbox_id(blinded_mailbox_id, params.user_pubkey())
 			.badarg("invalid blinded mailbox id")?;
 		let registration = BoardRegistration {
@@ -225,20 +257,41 @@ impl crate::Server {
 			register_attestation,
 			trust_confirmations: self.config.board_trust_confirmations,
 		};
-		let inserted = self.db.write(async |t| board::insert_board(t, &registration).await).await?;
+		let board_root = if self.config.expiry_payouts {
+			Some(board_vtxos.into_iter()
+				.find(|v| v.point() == utxo).context("board funding root missing")?)
+		} else {
+			None
+		};
+		let block_hash = tx_info.blockhash;
+		let inserted = self.db.write(async |t| {
+			let inserted = board::insert_board(t, &registration).await?;
+			// A co-signed board that was dropped past expiry before confirming
+			// or registering must not mint a Spendable VTXO, but its funding
+			// root must return to the frontier so watchmand pays out the owner.
+			// Only record `confirmed_height` from watchmand's own block table so
+			// a reorg ahead of watchmand cannot leave a fabricated confirmation.
+			if let Some(root) = board_root {
+				if t.try_get_bare_vtxo_by_id(utxo.into()).await?.is_none() {
+					let watchman_height = match block_hash {
+						Some(hash) => crate::database::block::get_block_by_hash(
+							t, crate::database::BlockTable::Watchmand, hash,
+						).await?.map(|b| b.height),
+						None => None,
+					};
+					t.record_board_owner(
+						root, params.exit_txid(), params.user_pubkey(),
+						unblinded_mailbox_id.as_pubkey(), params.ephemeral_server_pubkey(),
+						watchman_height,
+					).await?;
+				}
+			}
+			Ok(inserted)
+		}).await?;
 		if inserted {
 			info!("Registered board for utxo {}", utxo);
 		}
 
-		let funding_height = match tx_info.blockhash {
-			Some(hash) => {
-				let header: GetBlockHeaderResult = self.bitcoind.call_raw(
-					"getblockheader", &[bcd::json_arg(hash)?, true.into()],
-				).await?;
-				Some(BlockHeight::new(u32::try_from(header.height).context("funding height overflow")?))
-			},
-			None => None,
-		};
 		let trust_confirmations = u32::try_from(self.config.board_trust_confirmations)
 			.context("board_trust_confirmations overflow")?;
 		Ok(BoardTrust::pending(funding_height, trust_confirmations))
@@ -246,15 +299,23 @@ impl crate::Server {
 
 	/// The funding tx of a board must spend real onchain outputs.
 	async fn check_board_funding_inputs(&self, funding_tx: &Transaction) -> anyhow::Result<()> {
+		if funding_tx.input.is_empty() {
+			return badarg!("invalid funding tx: no inputs");
+		}
 		if funding_tx.input.len() > MAX_NB_BOARD_FUNDING_INPUTS {
 			return badarg!("invalid funding tx: too many inputs (max is {})",
 				MAX_NB_BOARD_FUNDING_INPUTS,
 			);
 		}
 
-		let input_txids = funding_tx.input.iter()
-			.map(|i| i.previous_output.txid)
-			.collect::<BTreeSet<_>>();
+		let mut seen_outpoints = BTreeSet::new();
+		let mut input_txids = BTreeSet::new();
+		for input in &funding_tx.input {
+			if !seen_outpoints.insert(input.previous_output) {
+				return badarg!("invalid funding tx: duplicate input {}", input.previous_output);
+			}
+			input_txids.insert(input.previous_output.txid);
+		}
 		for txid in input_txids {
 			if !bcd::tx_is_known(&self.bitcoind, txid).await? {
 				return badarg!("invalid funding tx: unknown input tx {}", txid);

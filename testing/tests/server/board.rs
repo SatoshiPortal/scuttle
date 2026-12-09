@@ -135,6 +135,7 @@ async fn board_service_validates_requests_and_creates_vtxos() {
 		let params = unchecked.clone().check().unwrap();
 		let (user_pub_nonce, user_partial_sig) = params.user_sign(user, &server_nonce).unwrap();
 		protos::board_server::CosignBoardRequest {
+			payout_owner: None,
 			board: Some(unchecked.into()),
 			unsigned_funding_tx: bitcoin::consensus::serialize(&unchecked.unsigned_funding_tx),
 			user_pub_nonce: user_pub_nonce.serialize().to_vec(),

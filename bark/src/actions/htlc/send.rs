@@ -321,7 +321,9 @@ pub(crate) async fn start_htlc_send(
 	payment_hash: PaymentHash,
 	htlc_expiry: BlockHeight,
 ) -> anyhow::Result<HtlcSend> {
-	let (_, ark_info) = wallet.require_server().await?;
+	let (srv, ark_info) = wallet.require_server().await?;
+	// A peer HTLC has two possible owners and no unique payout mailbox.
+	ensure!(!srv.expiry_payouts().await, "peer HTLCs are unavailable in expiry payout mode");
 	ensure!(amount > Amount::ZERO, "cannot create an HTLC of zero value");
 
 	let tip = wallet.inner.chain.tip().await?;
@@ -399,7 +401,7 @@ async fn run_cosign(wallet: &Wallet, send: &HtlcSend) -> Result<Progress, Advanc
 	let neg_amount = -send.amount.to_signed().context("amount out-of-range").abort()?;
 
 	let arkoor = wallet.create_checkpointed_arkoor_with_vtxos(
-		dest, inputs, change_keypair, Some(send.change_pieces.clone()),
+		dest, inputs, change_keypair, Some(send.change_pieces.clone()), None,
 	).await.retry_unless_rejected()?;
 
 	// The movement stays pending for as long as the HTLC is live.

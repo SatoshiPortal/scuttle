@@ -168,7 +168,7 @@ impl TxNursery {
 	/// Broadcast a nursery tx, logging the attempt and any error. The
 	/// caller can't act on a failure anyway: the nursery retries on the
 	/// next mempool update.
-	async fn broadcast(&self, tx: &Transaction, kind: NurseryTxKind) {
+	pub(crate) async fn broadcast(&self, tx: &Transaction, kind: NurseryTxKind) {
 		let txid = tx.compute_txid();
 		slog!(BroadcastingTx, txid, kind: kind.name().into(), raw_tx: serialize(tx));
 		if let Err(e) = bcd::broadcast_tx(&self.bitcoind, tx).await {

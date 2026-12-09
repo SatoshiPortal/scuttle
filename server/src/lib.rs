@@ -37,6 +37,7 @@ mod intman;
 pub mod ln;
 pub mod nursery;
 mod offboards;
+mod owner_mailbox;
 pub mod recovery;
 mod round;
 pub mod telemetry;
@@ -50,6 +51,7 @@ use crate::database::htlc_vtxo::{self, HtlcDirection};
 use crate::database::tree::VtxoTreeUpdate;
 pub use crate::intman::{CAPTAIND_API_KEY, CAPTAIND_CLI_API_KEY};
 pub use crate::config::Config;
+pub use crate::error::ExpiryPayoutRefusal;
 pub use bark_common::{fs_perms, secret};
 
 use std::collections::{HashMap, HashSet};
@@ -273,7 +275,7 @@ impl Server {
 		fs::create_dir_all(&cfg.data_dir).context("can't create dir")?;
 		fs_perms::harden(&cfg.data_dir, 0o700)?;
 
-		let db = database::Db::create(&cfg.postgres).await?;
+		let db = database::Db::create_with_payouts(&cfg.postgres, cfg.expiry_payouts).await?;
 
 		// Initiate key material.
 		let seed = {
@@ -308,6 +310,12 @@ impl Server {
 
 	#[allow(deprecated)] // vtxo_expiry_delta and offboard_feerate kept for old clients
 	pub fn ark_info(&self) -> ark::ArkInfo {
+		let mut fees = self.config.fees.clone();
+		if self.config.expiry_payouts && fees.expiry_payout.is_none() {
+			fees.expiry_payout = Some(ark::fees::ExpiryPayoutFees {
+				weight_vb: ark::fees::DEFAULT_EXPIRY_PAYOUT_WEIGHT_VB,
+			});
+		}
 		ark::ArkInfo {
 			network: self.config.network,
 			server_pubkey: self.server_pubkey,
@@ -330,7 +338,7 @@ impl Server {
 			max_round_participation_inputs: Some(server_rpc::MAX_NB_ROUND_PARTICIPATION_INPUTS),
 			max_round_amount: self.config.max_round_amount,
 			ln_receive_anti_dos_required: self.config.ln_receive_anti_dos_required,
-			fees: self.config.fees.clone(),
+			fees,
 			max_vtxo_exit_depth: self.config.max_vtxo_exit_depth,
 			tos_link: self.config.tos_link.clone(),
 		}
@@ -391,6 +399,8 @@ impl Server {
 		let db = database::Db::connect(&cfg.postgres)
 			.await
 			.context("failed to connect to db")?;
+		ensure!(db.expiry_payouts() == cfg.expiry_payouts,
+			"expiry_payouts differs from the mode fixed at database creation");
 
 		let bitcoind = bcd::build_client(&cfg.bitcoind.url, cfg.bitcoind.auth())?;
 		bcd::require_network(&bitcoind, cfg.network).await?;
@@ -772,18 +782,6 @@ impl Server {
 			.filter(|v| seen_ids.insert(v.id()))
 			.collect::<Vec<_>>();
 
-		// An htlc-send vtxo only exists once its signed chain is
-		// registered: that is when the server holds a claim on the funds.
-		let htlc_sends = vtxos.iter()
-			.filter_map(|v| match v.policy() {
-				VtxoPolicy::ServerHtlcSend(p) =>
-					Some((v.id(), p.payment_hash, p.htlc_expiry)),
-				VtxoPolicy::ServerHtlcSend_v0(p) =>
-					Some((v.id(), p.payment_hash, p.htlc_expiry)),
-				_ => None,
-			})
-			.collect::<Vec<_>>();
-
 		// Batch stored VTXO and deduplicated chain-anchor lookups in a single
 		// DB read transaction. Check existence and witnesses before querying
 		// each VTXO's anchor so rejected requests avoid unnecessary anchor
@@ -815,16 +813,11 @@ impl Server {
 			Ok((stored_by_id, anchors))
 		}).await?;
 
-		// Validating a chain checks a signature per tx, and a request can
-		// carry hundreds of txs. Run it off the async workers so it doesn't
-		// stall the runtime.
+		// Validate signatures and collect the signed chains off the async workers.
+		// Keep the exit check and expiry-payout replay handling on the original path.
 		let span = tracing::Span::current();
-		let (vtxos, signed_txs, registered_ids) = tokio::task::spawn_blocking(move || {
+		let (vtxos, update) = tokio::task::spawn_blocking(move || {
 			let _span = span.enter();
-			let mut signed_txs: Vec<Transaction> = Vec::new();
-			let mut seen_txids: HashSet<Txid> = HashSet::new();
-			let mut registered_ids: Vec<VtxoId> = Vec::with_capacity(vtxos.len());
-
 			for vtxo in &vtxos {
 				let vtxo_id = vtxo.id();
 				let stored = &stored_by_id[&vtxo_id];
@@ -842,24 +835,28 @@ impl Server {
 
 				// Only after validation: building the chain of an invalid vtxo panics.
 				Self::check_registration_matches_stored(&stored.vtxo, vtxo)?;
+			}
+			let update = registration_update(&vtxos);
+			anyhow::Ok((vtxos, update))
+		}).await.context("vtxo registration validation task failed")??;
+		self.check_registration_inputs_not_exited(&vtxos).await?;
 
-				// Collect all signed transactions from the VTXO, deduplicating
-				// by txid since different vtxos can share parent transactions.
+		fn registration_update(vtxos: &[Vtxo<Full>]) -> VtxoTreeUpdate {
+			let mut signed_txs = Vec::new();
+			let mut seen_txids = HashSet::new();
+			for vtxo in vtxos {
 				for item in vtxo.transactions() {
 					let txid = item.tx.compute_txid();
 					if seen_txids.insert(txid) {
-						trace!("Registering virtual tx {} for vtxo {}", txid, vtxo_id);
+						trace!("Registering virtual tx {} for vtxo {}", txid, vtxo.id());
 						signed_txs.push(item.tx);
 					}
 				}
-
-				registered_ids.push(vtxo_id);
 			}
-			debug!("Registering {} virtual txs for {} vtxos", signed_txs.len(), registered_ids.len());
-			anyhow::Ok((vtxos, signed_txs, registered_ids))
-		}).await.context("vtxo registration validation task failed")??;
-
-		self.check_registration_inputs_not_exited(&vtxos).await?;
+			VtxoTreeUpdate::new().upsert_signed_tx(signed_txs)
+				.provide_signatures(vtxos.to_vec())
+				.mark_vtxos_registered(vtxos.iter().map(Vtxo::id))
+		}
 
 		// Persist the fully-signed vtxos (so the server can later serve them to
 		// a wallet recovering from seed), upsert the signed chain, and flip the
@@ -867,12 +864,29 @@ impl Server {
 		// flip only affects `unregistered` vtxos; the stored vtxo bytes are
 		// overwritten regardless of state, which is safe because each vtxo was
 		// checked above to differ from the stored one only in its witnesses.
-		let update = VtxoTreeUpdate::new()
-			.upsert_signed_tx(signed_txs)
-			.provide_signatures(vtxos)
-			.mark_vtxos_registered(registered_ids);
 		self.db.write(async |t| {
-			t.execute_vtxo_tree_update(update).await?;
+			let mut vtxos = vtxos;
+			if let Err(error) = t.execute_vtxo_tree_update(update).await {
+				if !t.expiry_payouts() || !matches!(error.downcast_ref::<ExpiryPayoutRefusal>(),
+					Some(ExpiryPayoutRefusal::DecidedForPayout(_))) {
+					return Err(error);
+				}
+				let replays = t.completed_round_registration_replays(&vtxos).await?;
+				if replays.is_empty() { return Err(error); }
+				vtxos.retain(|v| !replays.contains(&v.id()));
+				if !vtxos.is_empty() {
+					t.execute_vtxo_tree_update(registration_update(&vtxos)).await?;
+				}
+			}
+			// An htlc-send vtxo only exists once its signed chain is
+			// registered: that is when the server holds a claim on the funds.
+			let htlc_sends = vtxos.iter().filter_map(|v| match v.policy() {
+				VtxoPolicy::ServerHtlcSend(p) =>
+					Some((v.id(), p.payment_hash, p.htlc_expiry)),
+				VtxoPolicy::ServerHtlcSend_v0(p) =>
+					Some((v.id(), p.payment_hash, p.htlc_expiry)),
+				_ => None,
+			}).collect::<Vec<_>>();
 			htlc_vtxo::create_htlc_vtxos(&t, &htlc_sends, HtlcDirection::Incoming).await?;
 			Ok(())
 		}).await?;

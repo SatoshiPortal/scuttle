@@ -215,6 +215,9 @@ impl<'t> Tx<'t> {
 
 	/// Get the payment attempt initiated against the given htlc
 	/// subscription that is open or succeeded.
+	///
+	/// Also returns succeeded attempts so settlement replays and cancellation
+	/// guards see the completed intra-Ark attempt.
 	pub async fn get_lightning_payment_attempt_by_subscription_id(
 		&self,
 		lightning_htlc_subscription_id: i64,
@@ -238,8 +241,11 @@ impl<'t> Tx<'t> {
 	///
 	/// `lightning_htlc_subscription_id` records the subscription the payment
 	/// was initiated against, making it an intra-Ark self-payment. This is
-	/// decided at initiation time and stored; it is never re-derived. It is
-	/// only cleared if that subscription refuses the payment.
+	/// decided at initiation time and stored; it is never re-derived.
+	///
+	/// When `initial_failure` is `Some(error)`, the attempt is inserted directly
+	/// in `Failed` status with that error (no `UPDATE` in the same transaction)
+	/// and `lightning_htlc_subscription_id = NULL`.
 	///
 	/// `user_agent` is the raw `x-user-agent` of the initiating client
 	/// ([`crate::telemetry::current_user_agent`]), not the bucketed metric
@@ -260,6 +266,55 @@ impl<'t> Tx<'t> {
 		retry_for: Duration,
 		// `None` for intra-Ark self-payments, which never reach CLN.
 		max_routing_fee: Option<Amount>,
+		// The id of the signed send intent, in payout mode.
+		intent_id: Option<&str>,
+	) -> anyhow::Result<i64> {
+		self.store_lightning_payment_attempt_inner(
+			node_id, invoice, amount, sender_mailbox_id, htlc_vtxo_ids,
+			lightning_htlc_subscription_id, block_height, user_fee, user_agent,
+			retry_for, max_routing_fee, intent_id, None,
+		).await
+	}
+
+	/// Store an immediately-failed payment attempt in a single `INSERT` (avoiding
+	/// an in-transaction `UPDATE` that trips the `updated_at` trigger) with
+	/// `lightning_htlc_subscription_id = NULL`.
+	pub async fn store_failed_lightning_payment_attempt(
+		&self,
+		node_id: LightningNodeId,
+		invoice: &Invoice,
+		amount: Amount,
+		sender_mailbox_id: Option<&MailboxIdentifier>,
+		htlc_vtxo_ids: &[VtxoId],
+		block_height: BlockHeight,
+		user_fee: Amount,
+		user_agent: Option<&str>,
+		retry_for: Duration,
+		intent_id: Option<&str>,
+		error: &str,
+	) -> anyhow::Result<i64> {
+		self.store_lightning_payment_attempt_inner(
+			node_id, invoice, amount, sender_mailbox_id, htlc_vtxo_ids,
+			None, block_height, user_fee, user_agent,
+			retry_for, None, intent_id, Some(error),
+		).await
+	}
+
+	async fn store_lightning_payment_attempt_inner(
+		&self,
+		node_id: LightningNodeId,
+		invoice: &Invoice,
+		amount: Amount,
+		sender_mailbox_id: Option<&MailboxIdentifier>,
+		htlc_vtxo_ids: &[VtxoId],
+		lightning_htlc_subscription_id: Option<i64>,
+		block_height: BlockHeight,
+		user_fee: Amount,
+		user_agent: Option<&str>,
+		retry_for: Duration,
+		max_routing_fee: Option<Amount>,
+		intent_id: Option<&str>,
+		initial_failure: Option<&str>,
 	) -> anyhow::Result<i64> {
 		let payment_hash = invoice.payment_hash();
 
@@ -277,7 +332,7 @@ impl<'t> Tx<'t> {
 		).await?;
 
 		if existing.is_some() {
-			bail!("payment attempt already open or succeeded for payment hash {}", payment_hash);
+			return badarg!("payment attempt already open or succeeded for payment hash {}", payment_hash);
 		}
 
 		let stmt = self.prepare("
@@ -287,19 +342,25 @@ impl<'t> Tx<'t> {
 				amount_msat,
 				sender_mailbox_id,
 				status,
+				error,
 				block_height,
 				user_fee_sat,
 				user_agent,
 				retry_for_secs,
+				intent_id,
 				max_routing_fee_msat,
 				created_at,
 				updated_at,
 				lightning_htlc_subscription_id
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW(), $11)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW(), $13)
 			RETURNING id, updated_at;
 		").await?;
 
-		let requested_status = LightningPaymentStatus::Requested;
+		let initial_status = if initial_failure.is_some() {
+			LightningPaymentStatus::Failed
+		} else {
+			LightningPaymentStatus::Requested
+		};
 		let mailbox_str = sender_mailbox_id.map(|id| id.to_string());
 		let block_height_i32 = i32::try_from(block_height.to_u32())?;
 		let user_fee_sat_i64 = i64::try_from(user_fee.to_sat())?;
@@ -307,14 +368,15 @@ impl<'t> Tx<'t> {
 		let max_routing_fee_msat_i64 = max_routing_fee
 			.map(|f| i64::try_from(f.to_msat()))
 			.transpose()?;
+		let linked_sub_id = if initial_failure.is_some() { None } else { lightning_htlc_subscription_id };
 		let row = self.query_one(
 			&stmt,
 			&[
 				&node_id, &payment_hash.to_string(), &(amount.to_msat() as i64),
-				&mailbox_str, &requested_status,
+				&mailbox_str, &initial_status, &initial_failure,
 				&block_height_i32, &user_fee_sat_i64, &user_agent, &retry_for_secs_i32,
-				&max_routing_fee_msat_i64,
-				&lightning_htlc_subscription_id,
+				&intent_id, &max_routing_fee_msat_i64,
+				&linked_sub_id,
 			],
 		).await?;
 
@@ -612,37 +674,22 @@ impl<'t> Tx<'t> {
 		}
 	}
 
-	/// Fail a payment attempt that its receive subscription refused, and
-	/// unlink it from that subscription in the same statement, so revoking its
-	/// HTLCs leaves that receive alone.
-	///
-	/// Keeps any previous error when `error` is `None`. Returns `None` if the
-	/// optimistic-lock predicate missed.
-	pub async fn fail_refused_lightning_payment_attempt(
+	/// Get every distinct receive subscription linked to any payment attempt
+	/// that used any of `htlc_vtxo_ids`, in ascending id order.
+	pub async fn get_htlc_subscription_ids_by_htlc_vtxos(
 		&self,
-		old_payment_attempt: &LightningPaymentAttempt,
-		error: Option<&str>,
-	) -> anyhow::Result<Option<jiff::Timestamp>> {
-		let stmt = self.prepare("
-			UPDATE lightning_payment_attempt
-			SET status = $3,
-				error = COALESCE($4, error),
-				lightning_htlc_subscription_id = NULL,
-				updated_at = NOW()
-			WHERE id = $1 AND updated_at = $2
-			RETURNING updated_at;
-		").await?;
-		let row = self.query_opt(
-			&stmt,
-			&[
-				&old_payment_attempt.id,
-				&PgTimestamp(old_payment_attempt.updated_at),
-				&LightningPaymentStatus::Failed,
-				&error,
-			],
-		).await?;
-
-		Ok(row.map(|r| r.get::<_, PgTimestamp>("updated_at").0))
+		htlc_vtxo_ids: &[VtxoId],
+	) -> anyhow::Result<Vec<i64>> {
+		let ids = htlc_vtxo_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+		let rows = self.query("
+			SELECT DISTINCT lpa.lightning_htlc_subscription_id
+			FROM lightning_payment_attempt lpa
+			JOIN lightning_payment_attempt_htlc_vtxo link ON link.lightning_payment_attempt_id = lpa.id
+			WHERE link.vtxo_id = ANY($1)
+				AND lpa.lightning_htlc_subscription_id IS NOT NULL
+			ORDER BY lpa.lightning_htlc_subscription_id
+		", &[&ids]).await?;
+		Ok(rows.into_iter().map(|row| row.get(0)).collect())
 	}
 
 	/// Cancel the receive subscription an intra-Ark payment was initiated

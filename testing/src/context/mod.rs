@@ -450,6 +450,7 @@ impl TestContext {
 		// NB we don't auto-complete `..Default::default()` here
 		// to force us to evaluate every value in test context.
 		server::config::Config {
+			expiry_payouts: false,
 			data_dir: data_dir.clone(),
 			network: Network::Regtest,
 			vtxo_lifetime: BlockDelta::new(432),
@@ -575,6 +576,7 @@ impl TestContext {
 					base_fee: Amount::ZERO,
 					ppm_expiry_table: vec![],
 				},
+				expiry_payout: None,
 			},
 			bitcoin_address_blocklist: None,
 			bitcoin_address_blocklist_refresh_interval: None,
@@ -604,9 +606,12 @@ impl TestContext {
 				progress_grace_period: BlockDelta::new(2),
 				claim_chunksize: 15.try_into().unwrap(),
 				incremental_relay_fee: FeeRate::from_sat_per_kvb_ceil(100),
+				expiry_payout_max_fee_rate: FeeRate::from_sat_per_vb_u32(1000),
+				expiry_payout_weight_vb: ark::fees::DEFAULT_EXPIRY_PAYOUT_WEIGHT_VB,
 				min_cpfp_amount: Amount::from_sat(10_000),
 			},
 			sweep_address: Some(sweep_address.to_string().parse().expect("invalid sweep address")),
+			sweep_descriptor: None,
 			data_dir: data_dir.clone(),
 			network: Network::Regtest,
 			min_trusted_confs: 1,
@@ -680,6 +685,7 @@ impl TestContext {
 	) -> bark::Config {
 		bark::Config {
 			server_address: srv.ark_url(),
+			require_expiry_payouts: false,
 			user_agent: None,
 			esplora_address: if bitcoind.is_none() {
 				Some(self.electrs.as_ref().expect("need either bitcoind or electrs").rest_url())

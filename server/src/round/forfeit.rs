@@ -274,11 +274,6 @@ impl Server {
 
 		let round_id = part.round_id.context("round participation has no round_id")?;
 		self.db.write(async |t| {
-			// Persist all signed forfeit txs in a single batch. Either all succeed or
-			// none do; on a partial failure the user retries with the same bundles.
-			t.set_forfeit_transactions(unlock_hash, &vtxo_ids, &ff_txs, &ff_txids).await
-				.context("error storing signed forfeit txs")?;
-
 			// Transition the round output vtxos from 'unclaimed' to 'spendable' and
 			// record the forfeit txid on the round inputs.
 			let round = t.get_round(round_id).await?
@@ -294,6 +289,18 @@ impl Server {
 			let output_vtxo_ids = leaf_idxs.into_iter()
 				.map(|idx| tree.build_vtxo(idx).id())
 				.collect::<Vec<_>>();
+
+			// Canonical lock order: lock all input + output vtxos in sorted order
+			// BEFORE `set_forfeit_transactions` locks `round_participation`.
+			let mut all_vtxo_ids = Vec::with_capacity(vtxo_ids.len() + output_vtxo_ids.len());
+			all_vtxo_ids.extend_from_slice(&vtxo_ids);
+			all_vtxo_ids.extend_from_slice(&output_vtxo_ids);
+			t.guard_spend_changes(&all_vtxo_ids).await?;
+
+			// Persist all signed forfeit txs in a single batch. Either all succeed or
+			// none do; on a partial failure the user retries with the same bundles.
+			t.set_forfeit_transactions(unlock_hash, &vtxo_ids, &ff_txs, &ff_txids).await
+				.context("error storing signed forfeit txs")?;
 
 			let update = VtxoTreeUpdate::new()
 				.upsert_signed_tx(ff_txs)

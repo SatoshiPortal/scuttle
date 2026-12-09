@@ -309,6 +309,9 @@ impl BoardChainListener {
 			if !board::mark_board_vtxo_created(t, pending.id).await? {
 				return Ok(None);
 			}
+			let update = if t.expiry_payouts() {
+				update.bind_owner_mailboxes([(board_vtxo_id, pending.unblinded_mailbox_id.as_pubkey())])?
+			} else { update };
 			t.execute_vtxo_tree_update(update).await?;
 			t.add_vtxo_to_frontier(expiry_vtxo_id).await?;
 			t.register_vtxo_confirmation(expiry_vtxo_id, funding_height).await?;

@@ -46,14 +46,24 @@ use crate::database::VtxoState;
 use crate::{check_max_amount, telemetry, Server, SECP};
 use crate::secret::Secret;
 use crate::error::{BadArgument, ContextExt, NotFound};
+use crate::error::ExpiryPayoutRefusal;
+use crate::database::expiry_payout::ownership::{OwnerBindingMismatch, StoredMailboxConflict};
 use crate::flux::{VtxoFluxGuard, OwnedVtxoFluxGuard};
 use crate::nursery::NurseryTxKind;
+use crate::owner_mailbox::{check_stored_round_outputs, round_owner_bindings};
 use crate::telemetry::{RoundStep, TimedRoundStep};
 use crate::utils::InstrumentedLock;
 use crate::wallet::{BdkWalletExt, PersistedWallet, WalletUtxoGuard};
 
 use self::funding::{UnsignedFundingTx, FundingTxSpec};
 use self::cosigners::{CosignerPartSigs, CosignerSession};
+
+lazy_static::lazy_static! {
+	/// Unspendable pubkey
+	/// 0x02 ++ sha256("unspendable1")
+	pub(crate) static ref UNSPENDABLE: PublicKey =
+		"02dfa52f6690299d2d6a08323083e290597b56fee125063e5f4e2957731639c42c".parse().unwrap();
+}
 
 #[macro_export]
 macro_rules! server_rslog {
@@ -168,6 +178,7 @@ fn check_round_inputs_spendable(
 	let mut unusable = Vec::new();
 	for v in vtxos {
 		if let Err(e) = v.check_spendable(chain_tip) {
+			if e.is::<ExpiryPayoutRefusal>() { return Err(e); }
 			debug!("round input vtxo {} is not spendable: {:#}", v.vtxo_id, e);
 			unusable.push(v.vtxo_id);
 		} else {
@@ -770,6 +781,8 @@ impl CollectingPayments {
 				anyhow!("invalid request: no outputs")
 			));
 		}
+		check_stored_round_outputs(&participation.outputs, srv.config.expiry_payouts)
+			.map_err(ProcessHarkParticipationError::BadParticipation)?;
 
 		let strategy = &participation.cosigner_strategy;
 		let configured = srv.cosigners.as_deref();
@@ -1005,7 +1018,7 @@ impl CollectingPayments {
 				Err(ProcessHarkParticipationError::BadParticipation(e)) => {
 					slog!(RoundParticipationRejected, unlock_hash, reason: format!("{:#}", e));
 
-					match srv.db.write(async |t| t.remove_round_participation(unlock_hash).await).await {
+					match srv.db.write(async |t| t.remove_pending_round_participation(unlock_hash).await).await {
 						Err(e) => warn!("Error removing hArk round participation for \
 							unlock hash {}: {:#}", unlock_hash, e),
 						Ok(false) => warn!("Couldn't removing hArk round participation for \
@@ -1059,10 +1072,6 @@ impl CollectingPayments {
 		// the single-output case is also annoying, so we require at least two.
 		while self.all_outputs.len() <= 1 {
 			lazy_static::lazy_static! {
-				/// Unspendable pubkey
-				/// 0x02 ++ sha256("unspendable1")
-				static ref UNSPENDABLE: PublicKey =
-					"02dfa52f6690299d2d6a08323083e290597b56fee125063e5f4e2957731639c42c".parse().unwrap();
 				/// hash without known preimage
 				static ref UNLOCK_HASH: sha256::Hash =
 					"deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".parse().unwrap();
@@ -1577,6 +1586,16 @@ fn create_signed_vtxo_tree(
 	signed_vtxos
 }
 
+fn recoverable_persist_error(error: &anyhow::Error) -> bool {
+	error.is::<ExpiryPayoutRefusal>() || error.is::<OwnerBindingMismatch>()
+		|| error.is::<StoredMailboxConflict>()
+		|| error.chain().any(|cause| {
+			cause.downcast_ref::<tokio_postgres::Error>()
+				.and_then(|e| e.code())
+				.is_some_and(|code| *code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED)
+		})
+}
+
 #[tracing::instrument(
 	skip(state, srv, signed_vtxos),
 	name = "Persist",
@@ -1596,6 +1615,19 @@ async fn persist_round(
 	state.round_step = round_step;
 
 	let unsigned_funding_tx = state.funding_tx.unsigned_tx();
+	let owner_bindings = if srv.config.expiry_payouts {
+		// The outputs of an interactive participation carry no mailbox, so
+		// that the server posts no round result to it. Their owner mailbox
+		// is in the participation.
+		let specs = &state.unsigned_vtxo_tree.spec.vtxos;
+		let mailboxes = specs.iter().zip(&state.output_mailbox_ids).map(|(spec, mailbox)| {
+			mailbox.or_else(|| state.interactive_participants.get(&spec.unlock_hash)?
+				.outputs.first()?.unblinded_mailbox_id)
+		}).collect::<Vec<_>>();
+		round_owner_bindings(signed_vtxos, specs, &mailboxes).map_err(RoundError::Fatal)?
+	} else {
+		Vec::new()
+	};
 
 	trace!("Storing round result");
 	if tracing::enabled!(RoundVtxoCreated::LEVEL) {
@@ -1613,6 +1645,7 @@ async fn persist_round(
 			state.all_inputs.keys().copied(),
 			signed_vtxos,
 			&state.interactive_participants,
+			&owner_bindings,
 		).await?;
 
 		// Post participations to mailboxes for wallet recovery support.
@@ -1641,6 +1674,14 @@ async fn persist_round(
 	telemetry::set_round_step_duration(round_step);
 
 	if let Err(e) = result {
+		// The transaction rolled back before funding was published, so the
+		// round can end safely. An expiry decision can take an input while
+		// the round collects signatures, as an on-chain exit can. An output
+		// that the server cannot bind to an owner mailbox fails the round,
+		// not the server.
+		if recoverable_persist_error(&e) {
+			return Err(RoundError::Recoverable(e));
+		}
 		// An input can exit onchain while we collect signatures. A rejected
 		// input is only returned after a rollback, so nothing was stored.
 		if e.downcast_ref::<BadArgument>().is_some() {
@@ -1839,11 +1880,15 @@ async fn perform_round(
 	slog!(RoundStarted, round_seq);
 	telemetry::set_round_seq(round_seq);
 
+	let mut max_output_vtxos = Tree::max_leaves_for_depth(srv.config.nb_round_nonces);
+	if srv.config.expiry_payouts {
+		max_output_vtxos = max_output_vtxos.min(crate::database::Tx::MAX_PAYOUT_MAILBOXES_PER_ROOT);
+	}
 	let round_data = RoundData {
 		// The maximum number of output vtxos per round based on the max number
 		// of vtxo tree nonces we require users to provide.
 		//TODO(stevenroose) should probably reverse the config here
-		max_output_vtxos: Tree::max_leaves_for_depth(srv.config.nb_round_nonces),
+		max_output_vtxos,
 		max_participation_outputs: srv.config.max_round_participation_outputs,
 		nb_vtxo_nonces: srv.config.nb_round_nonces,
 		max_vtxo_amount: srv.config.max_vtxo_amount,
@@ -2405,6 +2450,7 @@ impl Server {
 		let mut unusable = Vec::new();
 		for vtxo in &vtxos {
 			if let Err(e) = vtxo.check_spendable(chain_tip) {
+				if e.is::<ExpiryPayoutRefusal>() { return Err(e); }
 				debug!("delegated round input {} is not spendable: {:#}", vtxo.vtxo_id, e);
 				unusable.push(vtxo.vtxo_id);
 			}
@@ -2466,6 +2512,14 @@ mod tests {
 	use ark::test_util::VTXO_VECTORS;
 	use ark::test_util::dummy::{DummyTestVtxoSpec, DUMMY_USER_KEY};
 	use crate::flux::VtxosInFlux;
+
+	#[test]
+	fn mailbox_conflict_is_a_recoverable_round_error() {
+		let id = VTXO_VECTORS.board_vtxo.id();
+		let conflict = anyhow::Error::new(StoredMailboxConflict(id)).context("storing round");
+		assert!(recoverable_persist_error(&conflict));
+		assert!(!recoverable_persist_error(&anyhow::anyhow!("other storage failure")));
+	}
 
 	fn generate_pubkey() -> PublicKey {
 		let secp = Secp256k1::new();

@@ -11,6 +11,7 @@ use bitcoin::Amount;
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use log::{error, info, warn};
 use server_rpc::StatusExt;
+use server_rpc::protos::VtxoSpendState;
 
 use ark::{Vtxo, VtxoId};
 use ark::vtxo::Full;
@@ -354,9 +355,50 @@ async fn register_arkoor_receive(
 		}
 	}
 
+	check_payout_ownership(wallet, recv, &mut resolution).await.retry()?;
 	resolution.registered.sort_unstable();
 	resolution.lost.sort_unstable();
 	Ok(resolution)
+}
+
+/// A successful registration alone does not establish which wallet receives the expiry payout.
+async fn check_payout_ownership(
+	wallet: &Wallet,
+	recv: &ArkoorReceive,
+	resolution: &mut Resolution,
+) -> anyhow::Result<()> {
+	let (server, _) = wallet.require_server().await?;
+	if !server.expiry_payouts().await {
+		return Ok(());
+	}
+	let to_check = recv.vtxos.iter()
+		.filter(|v| !resolution.invalid.contains(&v.id()))
+		.collect::<Vec<_>>();
+	let statuses = wallet.fetch_received_vtxo_statuses(&to_check).await?;
+	for vtxo in to_check {
+		let id = vtxo.id();
+		match statuses.get(&id) {
+			Some(status) if !status.own_mailbox => {
+				warn!("Received arkoor VTXO {id} has the owner mailbox of another wallet, \
+					it will not be credited");
+				resolution.registered.retain(|v| *v != id);
+			},
+			Some(status) if status.is_spent() => {
+				if let Some(payout) = status.payout {
+					wallet.inner.db.set_vtxo_expiry_payout_state(id, payout).await?;
+				}
+				resolution.registered.retain(|v| *v != id);
+				if !resolution.lost.contains(&id) {
+					resolution.lost.push(id);
+				}
+			},
+			Some(status) if status.state == VtxoSpendState::Spendable => {},
+			_ => resolution.registered.retain(|v| *v != id),
+		}
+	}
+	resolution.lost.sort_unstable();
+	resolution.lost.dedup();
+	Ok(())
 }
 
 /// Settling -> done. Makes the registered VTXOs spendable, marks the lost ones
@@ -379,6 +421,14 @@ async fn settle_arkoor_receive(
 		.filter(|v| resolution.registered.contains(&v.id()))
 		.cloned()
 		.collect::<Vec<_>>();
+	if credited.is_empty() && !resolution.lost.is_empty() {
+		let paid_out = wallet.inner.db.get_wallet_vtxos(&resolution.lost).await.retry()?
+			.iter().all(|v| v.expiry_payout_state.is_some());
+		if paid_out && wallet.inner.db.get_movement_id_by_action(&recv.id()).await.retry()?.is_none() {
+			info!("Arkoor receive {} was paid out on-chain via expiry payout", recv.id());
+			return Ok(());
+		}
+	}
 	let status = if credited.is_empty() {
 		MovementStatus::Failed
 	} else {

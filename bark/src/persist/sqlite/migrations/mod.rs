@@ -94,6 +94,8 @@ use m0043_index_vtxo_state::Migration0043;
 use m0044_board::Migration0044;
 use m0045_htlc_preimage::Migration0045;
 
+use super::expiry_payout;
+
 pub struct MigrationContext {}
 
 impl MigrationContext {
@@ -155,6 +157,7 @@ impl MigrationContext {
 		self.try_migration(conn, &Migration0043{})?;
 		self.try_migration(conn, &Migration0044{})?;
 		self.try_migration(conn, &Migration0045{})?;
+		expiry_payout::create_tables(conn)?;
 
 		Ok(())
 	}

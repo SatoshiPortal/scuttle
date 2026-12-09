@@ -28,6 +28,7 @@ use ark::vtxo::HtlcVtxoPolicy;
 
 use crate::arkoor::{check_htlc_outputs, ArkoorCosignRequestValidationParams};
 use crate::error::ContextExt;
+use crate::owner_mailbox::DestinationBindings;
 use crate::Server;
 
 impl Server {
@@ -41,6 +42,9 @@ impl Server {
 		request: ArkoorPackageCosignRequest<VtxoId>,
 		input_spend: InputSpend,
 	) -> anyhow::Result<(ArkoorPackageBuilder<ServerCanCosign>, HtlcVtxoPolicy)> {
+		if self.config.expiry_payouts {
+			return badarg!("peer HTLCs are unavailable in expiry payout mode");
+		}
 		let input_vtxo_ids = request.inputs().cloned().collect::<Vec<VtxoId>>();
 		let input_vtxo_states = self.db.read(async |t| {
 			t.get_user_vtxos_by_id(&input_vtxo_ids).await
@@ -141,7 +145,7 @@ impl Server {
 		self.htlc_settler.settle(payment_preimage).await
 			.context("could not record htlc settlement")?;
 
-		let (builder, _) = self.cosign_oor_with_builder(builder).await?;
+		let (builder, _) = self.cosign_oor_with_builder(builder, &DestinationBindings::default()).await?;
 
 		slog!(HtlcClaimCosigned, payment_hash, htlc_vtxo_ids,
 			new_vtxo_ids: builder.build_unsigned_vtxos().map(|v| v.id()).collect(),
@@ -162,7 +166,7 @@ impl Server {
 			htlc_vtxo_ids: htlc_vtxo_ids.clone(),
 		);
 
-		let (builder, _) = self.cosign_oor_with_builder(builder).await?;
+		let (builder, _) = self.cosign_oor_with_builder(builder, &DestinationBindings::default()).await?;
 
 		slog!(HtlcRefundCosigned, payment_hash: policy.payment_hash, htlc_vtxo_ids,
 			new_vtxo_ids: builder.build_unsigned_vtxos().map(|v| v.id()).collect(),

@@ -36,7 +36,14 @@ impl rpc::server::BoardService for crate::Server {
 		let user_pub_nonce = musig::PublicNonce::from_bytes(&req.user_pub_nonce)?;
 		let user_partial_sig = musig::PartialSignature::from_bytes(&req.user_partial_sig)?;
 
-		let cosign = self.cosign_board(params, user_pub_nonce, user_partial_sig).await.to_status()?;
+		let owner = match req.payout_owner {
+			Some(owner) => Some((
+				BlindedMailboxIdentifier::from_bytes(&owner.blinded_mailbox_id)?,
+				BoardRegisterAttestation::from_bytes(&owner.register_attestation)?,
+			)),
+			None => None,
+		};
+		let cosign = self.cosign_board(params, user_pub_nonce, user_partial_sig, owner).await.to_status()?;
 
 		Ok(tonic::Response::new(protos::board_server::CosignBoardResponse {
 			exit_sig: cosign.exit_sig.serialize().to_vec(),

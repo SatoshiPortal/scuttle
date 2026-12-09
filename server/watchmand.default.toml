@@ -18,6 +18,11 @@ network = "regtest"
 # set above.
 #sweep_address = "<bitcoin address>"
 
+# Instead of sweep_address, a public ranged receive descriptor of your wallet.
+# watchmand then pays each sweep to the next address of the descriptor. Set
+# one of the two, not both.
+#sweep_descriptor = "tr(<account-tpub>/0/*)"
+
 # The interval at which the SyncManager polls for new blocks
 sync_manager_block_poll_interval = "100ms"
 
@@ -74,6 +79,12 @@ sweep_interval = "2h"
 progress_grace_period = 2
 claim_chunksize = 20
 incremental_relay_fee = "100 sat/kvb"
+# The highest feerate that an expiry payout or its replacement can pay.
+expiry_payout_max_fee_rate = "1000 sat/vb"
+# Each owner of an expired tree pays this weight multiplied by the regular
+# feerate of [fee_estimator] when the watchman decides the tree. Keep it equal
+# to fees.expiry_payout.weight_vb in captaind.toml, which wallets read.
+expiry_payout_weight_vb = 200
 min_cpfp_amount = "10000 sat"
 
 

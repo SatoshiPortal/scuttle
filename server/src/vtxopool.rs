@@ -1,13 +1,13 @@
 
 use std::{fmt, str};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 use std::time::Duration;
 
 use anyhow::Context;
 use bdk_wallet::coin_selection::SingleRandomDraw;
-use bitcoin::secp256k1::{rand, Keypair};
+use bitcoin::secp256k1::{rand, Keypair, PublicKey};
 use bitcoin::{Amount, OutPoint, Transaction};
 use futures::{stream, StreamExt, TryStreamExt};
 use tracing::{debug, error, info, warn};
@@ -27,6 +27,7 @@ use crate::database::tree::VtxoTreeUpdate;
 use crate::wallet::BdkWalletExt;
 use crate::{database, telemetry, Server, SECP};
 use crate::nursery::NurseryTxKind;
+use crate::owner_mailbox::pool_tree_update;
 
 
 /// Type used to express a vtxo issuance target for the [VtxoPool]
@@ -185,6 +186,16 @@ impl Data {
 		self.prune_threshold.is_some_and(|t| expiry <= t)
 	}
 
+	/// Remove specific VTXO ids from the in-memory pool (e.g. retired capped anchor).
+	pub fn remove_ids(&mut self, ids: &HashSet<VtxoId>) {
+		for by_amount in self.pool.values_mut() {
+			for vec in by_amount.values_mut() {
+				vec.retain(|id| !ids.contains(id));
+			}
+		}
+		self.prune();
+	}
+
 	/// Prune all vtxos expiring before or on the threshold.
 	///
 	/// Caller is responsible for updating telemetry afterwards.
@@ -192,12 +203,12 @@ impl Data {
 		// Keep the highest, a reorg can lower the threshold but not unprune buckets.
 		self.prune_threshold = Some(self.prune_threshold.map_or(threshold, |t| t.max(threshold)));
 		self.pool.retain(|expiration_height, _vtxo_map| {
-			let prune = *expiration_height > threshold;
-			if prune {
+			let keep = *expiration_height > threshold;
+			if !keep {
 				slog!(VtxoBucketPruned, threshold, expiration_height: *expiration_height);
 			}
-			prune
-		 });
+			keep
+		});
 	}
 
 	/// Take inputs from the pool to match the required amount
@@ -349,8 +360,9 @@ impl VtxoPool {
 		&self,
 		srv: &Server,
 		dest: ArkoorDestination,
+		owner_mailbox: Option<PublicKey>,
 		mut inputs: TakenInputs,
-		commit: F,
+		commit: &mut Option<F>,
 	) -> anyhow::Result<Vec<Vtxo<Full>>>
 	where
 		F: AsyncFnOnce(&database::Tx<'_>, &[Vtxo<Full>]) -> anyhow::Result<()>,
@@ -411,6 +423,9 @@ impl VtxoPool {
 		// The checkpoint caps the watchman's on-chain traversal when an exit
 		// anchors an allocation chain: checkpoints are swept at expiry instead
 		// of progressed further.
+		let input_anchors = input_vtxos.iter()
+			.map(|v| (v.id(), v.chain_anchor().to_string()))
+			.collect::<Vec<_>>();
 		let builder = ArkoorPackageBuilder::new(
 			input_vtxos.into_iter().map(|v| v.into_inner()),
 			outputs,
@@ -428,6 +443,9 @@ impl VtxoPool {
 
 		let change = check_change_outputs(change)?;
 
+		let bindings = owner_mailbox.into_iter()
+			.flat_map(|mailbox| sent.iter().map(move |vtxo| (vtxo.id(), mailbox)))
+			.collect::<Vec<_>>();
 		let update = VtxoTreeUpdate::new()
 			.upsert_signed_tx(signed_vtxs)
 			.insert_oor_spent_vtxos(internal_vtxos)
@@ -439,7 +457,8 @@ impl VtxoPool {
 				change.iter().cloned().map(ServerVtxo::from),
 				database::SpendState::Pool,
 			)
-			.mark_vtxos_oor_spent(input_spend_info);
+			.mark_vtxos_oor_spent(input_spend_info)
+			.bind_owner_mailboxes(bindings)?;
 
 		// An htlc-recv vtxo exists as soon as we hand out our signatures,
 		// so its htlc_vtxo row is written together with the vtxo itself.
@@ -476,7 +495,8 @@ impl VtxoPool {
 			None => None,
 		};
 
-		srv.db.write(async |t| {
+		let write_res = srv.db.write(async |t| {
+			t.guard_new_lightning_inputs(&input_ids).await?;
 			t.execute_vtxo_tree_update(update).await?;
 			htlc_vtxo::create_htlc_vtxos(&t, &htlc_recvs, HtlcDirection::Outgoing).await?;
 			t.mark_vtxopool_vtxos_spent(input_ids.iter().copied()).await
@@ -485,8 +505,30 @@ impl VtxoPool {
 				t.store_vtxopool_vtxo(change).await
 					.context("failed to store vtxopool change")?;
 			}
+			let commit = commit.take().expect("commit closure consumed once");
 			commit(&t, &sent).await
-		}).await?;
+		}).await;
+		if let Err(err) = write_res {
+			if let Some(capped) = err.downcast_ref::<crate::error::RootMailboxCapReached>() {
+				warn!("VtxoPool anchor {} hit payout recipient cap ({} > {}); retiring pool entries",
+					capped.anchor, capped.owners, capped.limit);
+				let uncapped = input_anchors.iter()
+					.filter(|(_, anchor)| anchor != &capped.anchor)
+					.map(|(id, _)| *id)
+					.collect::<Vec<_>>();
+				inputs.forget_except(&uncapped);
+				match srv.db.write(async |t| t.retire_vtxopool_vtxos_for_anchor(&capped.anchor).await).await {
+					Ok(retired) => {
+						let retired = retired.into_iter().collect::<HashSet<_>>();
+						self.data.lock().remove_ids(&retired);
+					},
+					Err(e) => warn!("Failed to retire capped vtxopool anchor {}: {:#}", capped.anchor, e),
+				}
+				update_all_bucket_metrics(&self.data);
+				self.issue_trigger.notify_one();
+			}
+			return Err(err);
+		}
 		let inputs = inputs.spent();
 
 		// Insert before any await, so cancellation can't leave the change out.
@@ -524,20 +566,50 @@ impl VtxoPool {
 		&self,
 		srv: &Server,
 		dest: ArkoorDestination,
+		owner_mailbox: Option<PublicKey>,
 		commit: F,
 	) -> anyhow::Result<Vec<Vtxo<Full>>>
 	where
 		F: AsyncFnOnce(&database::Tx<'_>, &[Vtxo<Full>]) -> anyhow::Result<()>,
 	{
-		let Some(inputs) = TakenInputs::take(&self.data, dest.total_amount) else {
-			self.issue_trigger.notify_one();
-			bail!("vtxo pool is empty");
-		};
+		{
+			let mut data = self.data.lock();
+			let before = data.pool.len();
+			data.prune_expiring(srv.chain_tip().height + self.config.vtxo_pre_expiry);
+			let pruned = data.pool.len() != before;
+			drop(data);
+			if pruned {
+				update_all_bucket_metrics(&self.data);
+			}
+		}
+		let mut commit = Some(commit);
+		let mut retired_cap = false;
+		for _ in 0..4 {
+			let Some(inputs) = TakenInputs::take(&self.data, dest.total_amount) else {
+				self.issue_trigger.notify_one();
+				if retired_cap {
+					return crate::error::unavailable!(
+						"vtxo pool is temporarily unavailable while refilling, try again later"
+					);
+				}
+				bail!("vtxo pool is empty");
+			};
 
-		let sent = self.prepare_arkoor(srv, dest, inputs, commit).await?;
-		update_all_bucket_metrics(&self.data);
-		self.check_trigger.notify_one();
-		Ok(sent)
+			match self.prepare_arkoor(srv, dest.clone(), owner_mailbox, inputs, &mut commit).await {
+				Ok(sent) => {
+					update_all_bucket_metrics(&self.data);
+					self.check_trigger.notify_one();
+					return Ok(sent);
+				},
+				Err(err) if err.downcast_ref::<crate::error::RootMailboxCapReached>().is_some()
+					&& commit.is_some() =>
+				{
+					retired_cap = true;
+				},
+				Err(err) => return Err(err),
+			}
+		}
+		crate::error::unavailable!("vtxo pool is temporarily unavailable while refilling, try again later")
 	}
 
 	/// Loads the pool from the database, call [Self::start] to begin issuance.
@@ -596,6 +668,20 @@ struct Process {
 impl Process {
 	#[tracing::instrument(skip(self))]
 	async fn issue_vtxos(&self, issuance: Vec<(Amount, usize)>) -> anyhow::Result<()> {
+		if self.srv.config.expiry_payouts {
+			let cap = crate::database::Tx::MAX_PAYOUT_MAILBOXES_PER_ROOT;
+			let total: usize = issuance.iter().map(|i| i.1).sum();
+			if total > cap {
+				for batch in chunk_issuance(issuance, cap) {
+					self.issue_vtxos_single(batch).await?;
+				}
+				return Ok(());
+			}
+		}
+		self.issue_vtxos_single(issuance).await
+	}
+
+	async fn issue_vtxos_single(&self, issuance: Vec<(Amount, usize)>) -> anyhow::Result<()> {
 		let nb_vtxos = issuance.iter().map(|i| i.1).sum();
 		if nb_vtxos < 2 {
 			warn!("Ignoring vtxopool issuance request for 1 VTXO");
@@ -724,6 +810,7 @@ impl Process {
 				tree.output_vtxos().map(ServerVtxo::from),
 				database::SpendState::Pool,
 			);
+		let update = if self.srv.config.expiry_payouts { pool_tree_update(&tx, &tree, &vtxos)? } else { update };
 		self.srv.db.write(async |t| {
 			t.execute_vtxo_tree_update(update).await?;
 			t.upsert_nursery_tx(&tx, NurseryTxKind::VtxoPool, confirm_target).await
@@ -861,6 +948,45 @@ impl Process {
 			}
 		}
 	}
+}
+
+/// Split a pool issuance plan into batches of at most `cap` leaves, ensuring
+/// the final batch never ends up with a single leaf (which `SignedTreeBuilder`
+/// rejects) when `cap >= 3`.
+fn chunk_issuance(issuance: Vec<(Amount, usize)>, cap: usize) -> Vec<Vec<(Amount, usize)>> {
+	let mut batches: Vec<Vec<(Amount, usize)>> = Vec::new();
+	let mut current: Vec<(Amount, usize)> = Vec::new();
+	let mut current_count = 0usize;
+	for (amount, mut remaining) in issuance {
+		while remaining > 0 {
+			let space = cap.saturating_sub(current_count);
+			if space == 0 {
+				batches.push(std::mem::take(&mut current));
+				current_count = 0;
+				continue;
+			}
+			let take = remaining.min(space);
+			current.push((amount, take));
+			current_count += take;
+			remaining -= take;
+		}
+	}
+	if !current.is_empty() {
+		batches.push(current);
+	}
+	if batches.len() >= 2 && batches.last().unwrap().iter().map(|i| i.1).sum::<usize>() == 1 {
+		let prev_idx = batches.len() - 2;
+		let prev = &mut batches[prev_idx];
+		if let Some(last_entry) = prev.last_mut() {
+			let amount = last_entry.0;
+			last_entry.1 -= 1;
+			if last_entry.1 == 0 {
+				prev.pop();
+			}
+			batches.last_mut().unwrap().insert(0, (amount, 1));
+		}
+	}
+	batches
 }
 
 #[cfg(test)]
@@ -1005,5 +1131,17 @@ mod test {
 		data.lock().prune_expiring(h(250));
 		drop(inputs);
 		assert_eq!(data.lock().len(), 0);
+	}
+
+	#[test]
+	fn test_chunk_issuance_respects_cap_and_avoids_singleton_tail() {
+		let batches = chunk_issuance(vec![(sat(1000), 2_001)], 2_000);
+		assert_eq!(batches.len(), 2);
+		assert_eq!(batches[0].iter().map(|i| i.1).sum::<usize>(), 1_999);
+		assert_eq!(batches[1].iter().map(|i| i.1).sum::<usize>(), 2);
+		for b in &batches {
+			let n: usize = b.iter().map(|i| i.1).sum();
+			assert!((2..=2_000).contains(&n));
+		}
 	}
 }

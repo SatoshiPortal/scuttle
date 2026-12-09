@@ -206,6 +206,9 @@ impl WalletAction for LightningReceive {
 	/// The step failed transiently. Retry it, unless the claim window
 	/// has closed or the claim retry budget is spent.
 	async fn on_retry(self, wallet: &Wallet, error: anyhow::Error) -> Advance<Self> {
+		if wallet.finish_paid_out_lightning_receive(&self).await {
+			return Advance::Done;
+		}
 		match &self.progress {
 			// No money committed; just back off. Expiry reaping happens in
 			// the step.
@@ -237,6 +240,9 @@ impl WalletAction for LightningReceive {
 	/// The step can't be completed as-is: the server rejected the request
 	/// or our own state is inconsistent.
 	async fn on_abort(self, wallet: &Wallet, error: anyhow::Error) -> Advance<Self> {
+		if wallet.finish_paid_out_lightning_receive(&self).await {
+			return Advance::Done;
+		}
 		match &self.progress {
 			// Nothing committed server-side: the executor removes the row
 			// when the action fails.
@@ -702,6 +708,7 @@ async fn prepare_lightning_receive_htlcs(
 struct PreparedClaim {
 	srv: ServerConnection,
 	builder: ArkoorPackageBuilder<UserGeneratedNonces>,
+	package: protos::ArkoorPackageCosignRequest,
 	keypairs: Vec<Keypair>,
 }
 
@@ -742,7 +749,9 @@ async fn prepare_lightning_receive_claim(
 		.generate_user_nonces(&keypairs)
 		.context("arkoor nonce generation for claim failed").abort()?;
 
-	Ok(PreparedClaim { srv, builder, keypairs })
+	let mut package = protos::ArkoorPackageCosignRequest::from(builder.cosign_request());
+	wallet.bind_output_mailboxes(&mut package.parts, recv.claim_destination.as_ref()).await.retry()?;
+	Ok(PreparedClaim { srv, builder, package, keypairs })
 }
 
 /// Claiming -> done, or -> Delivering when the receive has a claim
@@ -761,14 +770,24 @@ async fn claim_lightning_receive_htlcs(
 	htlcs: &Htlcs,
 	claim: PreparedClaim,
 ) -> Result<Option<Delivery>, AdvanceError> {
-	let PreparedClaim { mut srv, builder, keypairs } = claim;
+	let PreparedClaim { mut srv, builder, package, keypairs } = claim;
 
 	info!("Claiming arkoor against payment preimage for {}", recv.payment_hash);
-	let package_cosign_request = protos::ArkoorPackageCosignRequest::from(builder.cosign_request());
+	if wallet.expiry_payouts().await {
+		// The server can settle the payment before its reply arrives, so in
+		// payout mode the disclosure is stored before the request leaves: a
+		// payout of the HTLC-recv VTXOs ends a local receive only from
+		// PreimageRevealed. A forwarded receive still needs delivery.
+		let checkpoint = LightningReceive {
+			progress: Progress::PreimageRevealed(htlcs.clone()),
+			..recv.clone()
+		};
+		wallet.inner.db.upsert_wallet_action_checkpoint(&recv.id(), &checkpoint.into()).await.retry()?;
+	}
 	let resp = srv.client.claim_lightning_receive(protos::ClaimLightningReceiveRequest {
 		payment_hash: recv.payment_hash.to_byte_array().to_vec(),
 		payment_preimage: recv.payment_preimage.to_vec(),
-		cosign_request: Some(package_cosign_request),
+		cosign_request: Some(package),
 	}).await.retry_unless_rejected()?.into_inner();
 
 	// The preimage is out, so from here on only retry: the server's
@@ -782,7 +801,18 @@ async fn claim_lightning_receive_htlcs(
 		.build_signed_vtxos();
 
 	// Register the claim outputs so they are spendable for any later flow.
-	wallet.register_vtxo_transactions_with_server(&outputs).await.retry()?;
+	// If the server already decided the claim outputs for an expiry payout,
+	// their value goes to the claim destination's mailbox on-chain.
+	let mut decided_for_payout = false;
+	if let Err(e) = wallet.register_vtxo_transactions_with_server(&outputs).await {
+		if crate::expiry_payout::is_decided_for_payout(&e) {
+			warn!("Lightning receive claim outputs for {} were already decided for an expiry payout",
+				recv.payment_hash);
+			decided_for_payout = true;
+		} else {
+			return Err(e).retry();
+		}
+	}
 
 	let mut effective_balance = Amount::ZERO;
 	for vtxo in &outputs {
@@ -800,12 +830,27 @@ async fn claim_lightning_receive_htlcs(
 	// A destination owned by this wallet needs no mailbox delivery: the
 	// outputs are already keyed to one of our pubkeys.
 	let external_destination = match recv.claim_destination.as_ref() {
-		Some(destination) => match destination.policy().user_pubkey() {
-			Some(pubkey) => wallet.pubkey_keypair(&pubkey).await.retry()?.is_none(),
-			None => true,
-		},
+		Some(destination) => !wallet.is_own_address(destination).await.retry()?,
 		None => false,
 	};
+
+	if decided_for_payout {
+		wallet.mark_vtxos_as_spent(&htlcs.vtxo_ids).await.retry()?;
+		if !external_destination {
+			wallet.store_vtxos(&outputs, &VtxoState::Spent).await.retry()?;
+			wallet.record_expiry_payouts(outputs.iter().map(|v| v.id())).await;
+		}
+		let amount = recv.invoice.get_payment_amount(None).unwrap_or(effective_balance);
+		wallet.inner.db.record_settled_lightning_receive(
+			recv.payment_hash, recv.payment_preimage, &recv.invoice, amount,
+		).await.retry()?;
+		wallet.inner.movements.finish_movement_with_update(
+			htlcs.movement_id,
+			MovementStatus::Successful,
+			MovementUpdate::new().effective_balance(SignedAmount::ZERO),
+		).await.context("failed to finish paid-out lightning receive movement").retry()?;
+		return Ok(None);
+	}
 
 	if external_destination {
 		wallet.mark_vtxos_as_spent(&htlcs.vtxo_ids).await.retry()?;

@@ -95,6 +95,10 @@ impl<'a> Bolt11InvoiceBuilder<'a> {
 	/// are already theirs. Forwarding through a third party means trusting
 	/// it to eventually come back online and deliver, not trusting it with
 	/// custody.
+	///
+	/// A server in expiry payout mode pays an expired HTLC VTXO to this
+	/// wallet before the claim, and an expired claim output to the mailbox
+	/// of `claim_destination`.
 	pub fn claim_destination(mut self, claim_destination: impl Into<Option<ark::Address>>) -> Self {
 		self.claim_destination = claim_destination.into();
 		self
@@ -368,10 +372,15 @@ impl Wallet {
 
 		let mut vtxos = Vec::with_capacity(htlcs.vtxo_ids.len());
 		for id in htlcs.vtxo_ids.iter() {
-			vtxos.push(self.get_vtxo_by_id(*id).await?.vtxo);
+			let vtxo = self.get_vtxo_by_id(*id).await?;
+			if vtxo.state.kind() != VtxoStateKind::Spent {
+				vtxos.push(vtxo.vtxo);
+			}
 		}
 		let vtxo_refs = vtxos.iter().collect::<Vec<_>>();
-		self.inner.exit.start_exit_for_vtxos(&vtxo_refs).await?;
+		if !vtxo_refs.is_empty() {
+			self.inner.exit.start_exit_for_vtxos(&vtxo_refs).await?;
+		}
 
 		self.inner.movements.finish_movement_with_update(
 			htlcs.movement_id,

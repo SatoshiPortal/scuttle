@@ -244,3 +244,11 @@ CREATE TABLE bark_htlc_preimage (
 				preimage     TEXT NOT NULL,
 				created_at   DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
 			);
+CREATE TABLE expiry_payout_vtxo (
+		vtxo_id TEXT PRIMARY KEY,
+		status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'forfeited'))
+	);
+CREATE TABLE mailbox_key (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		mailbox_pubkey TEXT NOT NULL CHECK (length(mailbox_pubkey) = 66)
+	);

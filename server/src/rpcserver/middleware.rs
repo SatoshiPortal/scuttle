@@ -335,7 +335,8 @@ where
 			// Cap pver range to prevent cardinality explosion from malicious
 			// clients sending arbitrary values.
 			// We allow +50 above MAX to detect clients using newer versions,
-			if let Some(v) = pver && v <= MAX_PROTOCOL_VERSION + 50 {
+			// plus the Scuttle expiry-payout protocol version.
+			if let Some(v) = pver && (v <= MAX_PROTOCOL_VERSION + 50 || server_rpc::pver::is_payout_version(v)) {
 				telemetry::count_protocol_version(v);
 			}
 
