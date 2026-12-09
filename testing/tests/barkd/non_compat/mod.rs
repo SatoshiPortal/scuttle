@@ -8,3 +8,4 @@ mod mnemonic;
 mod notifications;
 mod onchain;
 mod signmessage;
+mod lightning;
