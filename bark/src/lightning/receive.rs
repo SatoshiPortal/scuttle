@@ -10,10 +10,10 @@ use server_rpc::protos;
 use ark::lightning::{Bolt11InvoiceExt, Preimage, PaymentHash};
 
 use crate::Wallet;
-use crate::actions::{DriveMode, WalletAction};
+use crate::actions::{AdvanceResultExt, DriveMode, WalletAction};
 use crate::actions::lightning::receive::{
-	Htlcs, LightningReceive, LightningReceiveState, Progress,
-	ln_recv_action_id, start_lightning_receive
+	Htlcs, IncomingStatus, LightningReceive, LightningReceiveNotFound, LightningReceiveState, Progress,
+	check_incoming_lightning_payment, ln_recv_action_id, start_lightning_receive
 };
 use crate::movement::MovementStatus;
 use crate::movement::update::MovementUpdate;
@@ -174,8 +174,9 @@ impl Wallet {
 	pub async fn lightning_receive_checkpoint(&self, hash: PaymentHash)
 		-> anyhow::Result<Option<LightningReceive>>
 	{
-		Ok(self.inner.db.get_wallet_action_checkpoint(&ln_recv_action_id(hash)).await?
-			.and_then(|cp| cp.into_lightning_receive()))
+		self.inner.db.get_wallet_action_checkpoint(&ln_recv_action_id(hash)).await?
+			.map(|cp| cp.into_lightning_receive().context("invalid checkpoint for Lightning receive"))
+			.transpose()
 	}
 
 	/// Look up the preimage for a receive by payment hash, for witnessing
@@ -204,7 +205,12 @@ impl Wallet {
 		if let Some(cp) = self.lightning_receive_checkpoint(hash).await? {
 			return Ok(LightningReceiveState::InProgress(cp));
 		}
-		bail!("no pending lightning receive found for this payment hash");
+		// The receive can settle between the two reads. It writes its settled
+		// record before it removes its checkpoint, so read the record again.
+		if let Some(settled) = self.inner.db.get_settled_lightning_receive(hash).await? {
+			return Ok(LightningReceiveState::Settled(settled));
+		}
+		Err(LightningReceiveNotFound.into())
 	}
 
 	/// Create, store and return a [`Bolt11Invoice`] for an incoming
@@ -284,19 +290,21 @@ impl Wallet {
 		let checkpoint = self.try_lock_action::<LightningReceive>(&ln_recv_action_id(hash)).await?
 			.context("receive operation already in progress for this payment")?;
 
-		let recv = checkpoint.get()
-			.context("no pending lightning receive found for this payment hash")?;
+		let Some(recv) = checkpoint.get() else {
+			return Err(LightningReceiveNotFound.into());
+		};
 
 		match recv.progress {
 			Progress::AwaitingPayment => {
-				// Best-effort server cancel: an abandoned hold invoice just
-				// expires server-side, so don't fail the local cancel on error.
-				if let Ok((mut srv, _)) = self.require_server().await {
-					if let Err(e) = srv.client.cancel_lightning_receive(
-						protos::CancelLightningReceiveRequest { payment_hash: hash.to_vec() },
-					).await {
-						warn!("server did not cancel lightning receive {}: {}", hash, e);
-					}
+				let (mut srv, _) = self.require_server().await?;
+				if let Err(e) = srv.client.cancel_lightning_receive(
+					protos::CancelLightningReceiveRequest { payment_hash: hash.to_vec() },
+				).await {
+					warn!("server did not cancel lightning receive {}: {}", hash, e);
+					// The server may have accepted the payment before this wallet synced.
+					let status = check_incoming_lightning_payment(self, recv).await.into_anyhow()?;
+					ensure!(matches!(status, IncomingStatus::Pending | IncomingStatus::Canceled),
+						"cannot cancel: payment is already in progress");
 				}
 				checkpoint.finish(self).await
 			},
@@ -330,8 +338,9 @@ impl Wallet {
 		let checkpoint = self.try_lock_action::<LightningReceive>(&ln_recv_action_id(hash)).await?
 			.context("receive operation already in progress for this payment")?;
 
-		let recv = checkpoint.get()
-			.context("no pending lightning receive found for this payment hash")?;
+		let Some(recv) = checkpoint.get() else {
+			return Err(LightningReceiveNotFound.into());
+		};
 
 		let htlcs = match &recv.progress {
 			Progress::PreimageRevealed(htlcs) => htlcs,

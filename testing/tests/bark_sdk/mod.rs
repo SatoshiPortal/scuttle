@@ -17,6 +17,7 @@ mod lightning;
 mod mailbox;
 mod offboard;
 mod payment_request;
+mod receive_cancel;
 mod recovery;
 mod refresh_schedule;
 mod round;

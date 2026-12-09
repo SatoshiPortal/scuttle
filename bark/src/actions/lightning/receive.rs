@@ -311,6 +311,11 @@ pub enum LightningReceiveState {
 	Settled(SettledLightningReceive),
 }
 
+/// This wallet has neither a settled receipt nor a pending receive for the hash.
+#[derive(Debug, thiserror::Error)]
+#[error("no pending lightning receive found for this payment hash")]
+pub struct LightningReceiveNotFound;
+
 /// Outcome of polling the server for an inbound payment while in
 /// [`Progress::AwaitingPayment`].
 pub(crate) enum IncomingStatus {
@@ -446,7 +451,7 @@ pub(crate) async fn compute_lightning_receive_anti_dos(
 
 /// AwaitingPayment poll: ask the server whether an inbound payment has
 /// arrived without waiting.
-async fn check_incoming_lightning_payment(
+pub(crate) async fn check_incoming_lightning_payment(
 	wallet: &Wallet,
 	recv: &LightningReceive,
 ) -> Result<IncomingStatus, AdvanceError> {
