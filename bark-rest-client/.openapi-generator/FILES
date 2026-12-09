@@ -134,6 +134,7 @@ docs/HtlcVtxoInfo.md
 docs/HtlcsApi.md
 docs/ImportVtxoRequest.md
 docs/InternalServerError.md
+docs/IntraArkFees.md
 docs/InvoiceInfo.md
 docs/LightningApi.md
 docs/LightningInvoiceForAddressRequest.md
@@ -383,6 +384,7 @@ src/models/htlc_preimage_response.rs
 src/models/htlc_vtxo_info.rs
 src/models/import_vtxo_request.rs
 src/models/internal_server_error.rs
+src/models/intra_ark_fees.rs
 src/models/invoice_info.rs
 src/models/lightning_invoice_for_address_request.rs
 src/models/lightning_invoice_request.rs
