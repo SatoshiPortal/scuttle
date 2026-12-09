@@ -544,6 +544,7 @@ impl TestContext {
 					base_fee: Amount::ZERO,
 					ppm_expiry_table: vec![],
 				},
+				intra_ark: None,
 				expiry_payout: None,
 			},
 			bitcoin_address_blocklist: None,

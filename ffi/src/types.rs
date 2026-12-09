@@ -1114,6 +1114,19 @@ pub struct LightningSendFees {
 	pub ppm_expiry_table: Vec<PpmExpiryFeeEntry>,
 }
 
+/// Lightning fees for a payment that settles on this Ark server.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(
+	feature = "wasm-web",
+	derive(tsify::Tsify),
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct IntraArkFees {
+	pub lightning_send: LightningSendFees,
+	pub lightning_receive: LightningReceiveFees,
+}
+
 /// The Ark server's complete fee schedule, mirroring `ark::fees::FeeSchedule`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1130,6 +1143,9 @@ pub struct FeeSchedule {
 	pub lightning_send: LightningSendFees,
 	#[cfg_attr(feature = "wasm-web", tsify(optional))]
 	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	pub intra_ark: Option<IntraArkFees>,
+	#[cfg_attr(feature = "wasm-web", tsify(optional))]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
 	pub expiry_payout_weight_vb: Option<u64>,
 }
 
@@ -1142,6 +1158,15 @@ impl From<&ark::fees::FeeSchedule> for FeeSchedule {
 					ppm: e.ppm.0,
 				})
 				.collect()
+		};
+		let receive = |f: &ark::fees::LightningReceiveFees| LightningReceiveFees {
+			base_fee_sats: f.base_fee.to_sat(),
+			ppm: f.ppm.0,
+		};
+		let send = |f: &ark::fees::LightningSendFees| LightningSendFees {
+			min_fee_sats: f.min_fee.to_sat(),
+			base_fee_sats: f.base_fee.to_sat(),
+			ppm_expiry_table: table(&f.ppm_expiry_table),
 		};
 		Self {
 			board: BoardFees {
@@ -1158,15 +1183,12 @@ impl From<&ark::fees::FeeSchedule> for FeeSchedule {
 				base_fee_sats: f.refresh.base_fee.to_sat(),
 				ppm_expiry_table: table(&f.refresh.ppm_expiry_table),
 			},
-			lightning_receive: LightningReceiveFees {
-				base_fee_sats: f.lightning_receive.base_fee.to_sat(),
-				ppm: f.lightning_receive.ppm.0,
-			},
-			lightning_send: LightningSendFees {
-				min_fee_sats: f.lightning_send.min_fee.to_sat(),
-				base_fee_sats: f.lightning_send.base_fee.to_sat(),
-				ppm_expiry_table: table(&f.lightning_send.ppm_expiry_table),
-			},
+			lightning_receive: receive(&f.lightning_receive),
+			lightning_send: send(&f.lightning_send),
+			intra_ark: f.intra_ark.as_ref().map(|f| IntraArkFees {
+				lightning_send: send(&f.lightning_send),
+				lightning_receive: receive(&f.lightning_receive),
+			}),
 			expiry_payout_weight_vb: f.expiry_payout.as_ref().map(|f| f.weight_vb),
 		}
 	}
@@ -3481,6 +3503,7 @@ mod tests {
 		use bitcoin::Amount;
 
 		let upstream = af::FeeSchedule {
+			intra_ark: None,
 			expiry_payout: Some(af::ExpiryPayoutFees { weight_vb: 200 }),
 			board: af::BoardFees {
 				min_fee: Amount::from_sat(100),
@@ -3521,6 +3544,7 @@ mod tests {
 
 		let ffi: FeeSchedule = (&upstream).into();
 		assert_eq!(ffi.expiry_payout_weight_vb, Some(200));
+		assert!(ffi.intra_ark.is_none());
 		assert_eq!(ffi.board.min_fee_sats, 100);
 		assert_eq!(ffi.board.ppm, 4000);
 		assert_eq!(ffi.offboard.fixed_additional_vb, 110);
