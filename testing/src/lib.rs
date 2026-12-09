@@ -11,6 +11,7 @@ pub mod constants;
 pub mod daemon;
 pub mod lightning;
 pub mod lock_manager;
+pub mod payout_wallet;
 pub mod ports;
 pub mod util;
 pub mod bark;

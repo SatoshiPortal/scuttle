@@ -3,6 +3,7 @@ mod blocklist;
 mod board;
 mod board_legacy;
 mod block_index;
+mod expiry_payout;
 mod forfeit;
 mod lightning;
 mod mailbox;
