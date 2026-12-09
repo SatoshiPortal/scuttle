@@ -248,20 +248,19 @@ impl<'t> Tx<'t> {
 
 		let check_stmt = self.prepare("
 			SELECT id FROM lightning_payment_attempt
-			WHERE payment_hash = $1 AND status NOT IN ($2, $3)
+			WHERE payment_hash = $1 AND status <> $2
 			LIMIT 1
 			FOR UPDATE;
 		").await?;
 
 		let status_failed = LightningPaymentStatus::Failed;
-		let status_succeeded = LightningPaymentStatus::Succeeded;
 		let existing = self.query_opt(
 			&check_stmt,
-			&[&payment_hash.to_string(), &status_failed, &status_succeeded],
+			&[&payment_hash.to_string(), &status_failed],
 		).await?;
 
 		if existing.is_some() {
-			bail!("open payment attempt already exists for payment hash {}", payment_hash);
+			bail!("payment attempt already open or succeeded for payment hash {}", payment_hash);
 		}
 
 		let stmt = self.prepare("

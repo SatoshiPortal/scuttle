@@ -702,6 +702,10 @@ impl Server {
 			}
 		}
 
+		if self.htlc_settler.is_settled(payment_hash).await?.is_some() {
+			return badarg!("invoice has already been paid");
+		}
+
 		// A payment hash carries at most one subscription.
 		let subscription = self.db.read(async |t|
 			t.get_htlc_subscription_by_payment_hash(payment_hash).await

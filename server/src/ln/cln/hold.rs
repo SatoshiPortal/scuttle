@@ -270,12 +270,19 @@ impl ClnHoldProcess {
 			let Some(_guard) = self.try_lock_subscription(&htlc_subscription).await? else {
 				continue;
 			};
-			self.cancel_invoice_and_htlc_subscription(
+			if let Err(e) = self.cancel_invoice_and_htlc_subscription(
 				&mut hold_client,
 				htlc_subscription.invoice.payment_hash(),
 				&htlc_subscription,
 				reason,
-			).await?;
+			).await {
+				error!(
+					payment_hash = %htlc_subscription.payment_hash,
+					subscription_id = htlc_subscription.id,
+					"Failed to cancel open hold subscription; continuing with remaining subscriptions: {:#}",
+					e,
+				);
+			}
 		}
 
 		Ok(())
