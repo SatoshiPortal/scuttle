@@ -230,6 +230,17 @@ impl<T> Daemon<T>
 		}
 	}
 
+	/// Reap a daemon that the test expects to exit by itself, before restarting it.
+	pub async fn wait_for_exit(&self) -> anyhow::Result<std::process::ExitStatus> {
+		let mut child = self.child.lock().await;
+		let status = child.as_mut().expect("daemon not started").wait().await?;
+		child.take();
+		drop(child);
+		self.inner.cleanup_external();
+		*self.daemon_state.lock().await = DaemonState::Stopped;
+		Ok(status)
+	}
+
 	pub async fn stop(&self) -> anyhow::Result<()> {
 		trace!("Stopping {}", self.name);
 		let mut state_lock = self.daemon_state.lock().await;

@@ -522,6 +522,12 @@ async fn expiry_payout_cancelled_refresh_keeps_its_preimage() {
 		.await.unwrap();
 	let partial = rpc.round_participation_status(request.clone()).await.unwrap().into_inner();
 	assert!(partial.unlock_preimage.is_none());
+	let proof = rpc.round_participation_status(protos::RoundParticipationStatusRequest {
+		refresh_proof_vtxo_id: Some(leaf.id().to_bytes().to_vec()),
+		..request.clone()
+	}).await.unwrap().into_inner();
+	assert_eq!(proof.status, protos::RoundParticipationStatus::RoundPartIssued as i32);
+	assert!(proof.unlock_preimage.is_none());
 	db.write(async |t| {
 		for input in &inputs {
 			t.execute("INSERT INTO round_part_input(participation_id, vtxo_id) VALUES($1, $2)",

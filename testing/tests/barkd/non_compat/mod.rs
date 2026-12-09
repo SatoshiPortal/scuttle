@@ -8,5 +8,7 @@ mod lifecycle;
 mod mnemonic;
 mod notifications;
 mod onchain;
+mod refresh_cosigners;
+mod refresh_crashes;
 mod signmessage;
 mod lightning;
