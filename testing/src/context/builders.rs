@@ -256,7 +256,7 @@ impl<'a> WatchmandBuilder<'a> {
 pub struct BarkdBuilder<'a> {
 	ctx: &'a TestContext,
 	name: String,
-	srv: &'a Captaind,
+	srv: &'a dyn super::ToArkUrl,
 	own_bitcoind: bool,
 	mnemonic: Option<String>,
 	birthday_height: Option<u32>,
@@ -271,7 +271,7 @@ impl<'a> BarkdBuilder<'a> {
 	pub(super) fn new(
 		ctx: &'a TestContext,
 		name: impl AsRef<str>,
-		srv: &'a Captaind,
+		srv: &'a dyn super::ToArkUrl,
 	) -> Self {
 		BarkdBuilder {
 			ctx,
