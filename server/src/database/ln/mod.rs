@@ -992,15 +992,16 @@ impl<'t> Tx<'t> {
 	/// empty vec means every linked vtxo transitioned.
 	pub async fn mark_htlc_send_vtxos_ln_spent(
 		&self,
-		payment_hash: PaymentHash,
+		attempt_id: i64,
 	) -> anyhow::Result<Vec<VtxoId>> {
 		let stmt = self.prepare("
 			WITH found AS (
 				SELECT vtxo.vtxo_id, vtxo.spend_state
 				FROM vtxo
 				JOIN lightning_payment_attempt_htlc_vtxo link ON link.vtxo_id = vtxo.vtxo_id
-				JOIN lightning_payment_attempt lpa ON lpa.id = link.lightning_payment_attempt_id
-				WHERE lpa.payment_hash = $1
+				WHERE link.lightning_payment_attempt_id = $1
+				ORDER BY vtxo.vtxo_id
+				FOR NO KEY UPDATE OF vtxo
 			),
 			updated AS (
 				UPDATE vtxo
@@ -1013,7 +1014,7 @@ impl<'t> Tx<'t> {
 			WHERE vtxo_id NOT IN (SELECT vtxo_id FROM updated)
 		").await?;
 
-		let rows = self.query(&stmt, &[&payment_hash.to_string()]).await
+		let rows = self.query(&stmt, &[&attempt_id]).await
 			.context("failed to mark HTLC-send vtxos as ln-spent")?;
 
 		rows.iter()
