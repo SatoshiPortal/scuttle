@@ -2039,8 +2039,14 @@ impl Wallet {
 					continue;
 				}
 				debug!("Cancelling pending round participation {}", id);
-				if let Err(e) = state.state_mut().try_cancel(self).await {
-					warn!("Error cancelling pending round: {:#}", e);
+				match state.state_mut().try_cancel(self).await {
+					Ok(true) => {
+						if let Err(e) = self.inner.db.remove_round_state(&state).await {
+							warn!("Error removing canceled round state from db: {:#}", e);
+						}
+					},
+					Ok(false) => {},
+					Err(e) => warn!("Error cancelling pending round: {:#}", e),
 				}
 			}
 		}
