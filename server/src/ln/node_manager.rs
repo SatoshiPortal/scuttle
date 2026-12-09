@@ -335,6 +335,7 @@ impl LightningManager {
 		};
 
 		let attempt_id = self.db.write(async |t| {
+			t.ensure_not_settled(payment_hash).await?;
 			let attempt_id = t.store_lightning_payment_start(
 				node.id, &invoice, amount, sender_mailbox_id, htlc_vtxo_ids,
 				lightning_htlc_subscription_id,
@@ -642,6 +643,7 @@ impl LightningManager {
 		};
 
 		let stored = self.db.write(async |t| {
+			t.ensure_not_settled(payment_hash).await?;
 			t.store_generated_lightning_receive(
 				node.id, &invoice, amount.to_msat(), receiver_mailbox_id.as_ref(),
 				claim_pubkey, user_agent.as_deref(),
