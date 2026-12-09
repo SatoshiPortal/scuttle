@@ -4,6 +4,7 @@
 
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
+**cosigner_retry_at** | Option<**i64**> | When the captain expects to retry after failing to reach the cosigner threshold (Unix seconds). | [optional]
 **funding_tx_hex** | Option<**String**> |  | [optional]
 **funding_txid** | Option<**String**> | The round transaction id, if already assigned | 
 **id** | **i32** | Unique identifier for the round | 

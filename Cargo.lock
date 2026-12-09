@@ -191,7 +191,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snot-cosignerd-client",
- "snot-protocol",
+ "snot-protocol 0.4.0",
  "snot-registry-client",
  "tokio",
  "tokio-postgres",
@@ -745,7 +745,8 @@ dependencies = [
  "serde_json",
  "smallvec",
  "snot-cosignerd-client",
- "snot-protocol",
+ "snot-protocol 0.1.0",
+ "snot-protocol 0.4.0",
  "snot-registry-client",
  "thiserror 2.0.21",
  "tokio",
@@ -5136,8 +5137,19 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_repr",
- "snot-protocol",
+ "snot-protocol 0.4.0",
  "url",
+]
+
+[[package]]
+name = "snot-protocol"
+version = "0.1.0"
+source = "git+https://github.com/SatoshiPortal/cosignerd.git?rev=3676d8fec49b9496ff1a76afbf095d0ced8fad9c#3676d8fec49b9496ff1a76afbf095d0ced8fad9c"
+dependencies = [
+ "bitcoin",
+ "secp256k1 0.33.1",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5161,7 +5173,7 @@ checksum = "107f58681c1f7b59802918bdfdde004f31830f468e8c514ae9a650f6b4d7a1fc"
 dependencies = [
  "serde",
  "serde_json",
- "snot-protocol",
+ "snot-protocol 0.4.0",
  "thiserror 2.0.21",
  "time",
 ]
@@ -5177,7 +5189,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_repr",
- "snot-protocol",
+ "snot-protocol 0.4.0",
  "snot-registry",
  "url",
 ]

@@ -25,7 +25,9 @@ pub mod sqlite;
 pub(crate) mod test_suite;
 
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use crate::round::refresh_proof::{Evidence, Origin, Verification};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -77,6 +79,16 @@ use crate::vtxo::{ExpiryPayoutState, VtxoLockHolder, VtxoState, VtxoStateKind, W
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait BarkPersister: Send + Sync + 'static {
+	/// Remember how to recover proof for a specific locally accepted delegated output.
+	async fn remember_refresh_origin(&self, origin: &Origin) -> anyhow::Result<()>;
+
+	async fn pending_refresh_origins(&self) -> anyhow::Result<Vec<Origin>>;
+
+	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification,
+		evidence: Option<&Evidence>) -> anyhow::Result<()>;
+
+	async fn refresh_verifications(&self, ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verification>>;
+
 	/// Check if the wallet is initialized.
 	///
 	/// Returns:

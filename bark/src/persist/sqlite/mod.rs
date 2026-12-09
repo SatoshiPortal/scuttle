@@ -12,11 +12,15 @@ mod convert;
 mod expiry_payout;
 mod migrations;
 mod query;
+mod refresh_proof;
 mod timestamp;
 
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+
+use crate::round::refresh_proof::{Evidence, Origin, Verification};
 
 use anyhow::Context;
 use bitcoin::{Amount, Network, Txid};
@@ -122,6 +126,23 @@ impl SqliteClient {
 
 #[async_trait]
 impl BarkPersister for SqliteClient {
+	async fn remember_refresh_origin(&self, origin: &Origin) -> anyhow::Result<()> {
+		refresh_proof::remember_origin(&self.connect()?, origin)
+	}
+
+	async fn pending_refresh_origins(&self) -> anyhow::Result<Vec<Origin>> {
+		refresh_proof::pending_origins(&self.connect()?)
+	}
+
+	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification,
+		evidence: Option<&Evidence>) -> anyhow::Result<()> {
+		refresh_proof::record_verification(&self.connect()?, origin, verification, evidence)
+	}
+
+	async fn refresh_verifications(&self, ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verification>> {
+		refresh_proof::verifications(&self.connect()?, ids)
+	}
+
 	async fn init_wallet(&self, properties: &WalletProperties) -> anyhow::Result<()> {
 		let mut conn = self.connect()?;
 		let tx = conn.transaction()?;

@@ -471,6 +471,9 @@ pub struct Config {
 	/// Default value: false
 	#[serde(default)]
 	pub require_expiry_payouts: bool,
+	/// Identity keys and minimum participation for labeling delegated refreshes.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refresh_cosigners: Option<ark::vtxo::refresh::RefreshCosignerPolicy>,
 }
 
 impl Config {
@@ -507,6 +510,7 @@ impl Config {
 			cosigner_strategy: CosignerStrategy::Unrestricted,
 			daemon: DaemonConfig::default(),
 			require_expiry_payouts: false,
+			refresh_cosigners: None,
 		};
 
 		if network != Network::Bitcoin {

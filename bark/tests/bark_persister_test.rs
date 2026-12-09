@@ -6,6 +6,8 @@
 //!
 
 
+use std::collections::HashMap;
+
 #[cfg(feature = "onchain-bdk")]
 use bdk_wallet::ChangeSet;
 use bitcoin::consensus::deserialize;
@@ -33,6 +35,7 @@ use bark::persist::models::{
 	PaidInvoice, StoredBoard, StoredExit, StoredRoundState, Unlocked, RoundStateId, SerdeRoundState,
 };
 use bark::round::RoundState;
+use bark::round::refresh_proof::{Evidence, Origin, Verification};
 use bark::vtxo::{ExpiryPayoutState, VtxoLockHolder, VtxoState, VtxoStateKind};
 
 
@@ -41,6 +44,27 @@ struct Dummy;
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl BarkPersister for Dummy {
+	async fn remember_refresh_origin(&self, _origin: &Origin) -> anyhow::Result<()> {
+		Ok(())
+	}
+
+	async fn pending_refresh_origins(&self) -> anyhow::Result<Vec<Origin>> {
+		Ok(Vec::new())
+	}
+
+	async fn record_refresh_verification(
+		&self,
+		_origin: &Origin,
+		_verification: &Verification,
+		_evidence: Option<&Evidence>,
+	) -> anyhow::Result<()> {
+		Ok(())
+	}
+
+	async fn refresh_verifications(&self, _ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verification>> {
+		Ok(HashMap::new())
+	}
+
 	async fn init_wallet(&self, _properties: &WalletProperties) -> anyhow::Result<()> {
 		Ok(())
 	}

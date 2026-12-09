@@ -192,10 +192,35 @@ impl From<ExpiryPayoutState> for ExpiryPayoutStateInfo {
 	}
 }
 
+/// Local wallet policy result for delegated refresh cosignatures.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(ToSchema))]
+pub struct RefreshCosignerVerdict {
+	/// policy_off, awaiting_proof, invalid_proof, threshold_unmet, or threshold_met.
+	pub status: String,
+	/// Advisory result for this VTXO. Absent when no wallet policy is configured.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub safe: Option<bool>,
+	/// Verified external cosigner identities.
+	pub verified_identities: Vec<String>,
+	pub trusted_count: u16,
+	pub required_count: u16,
+}
+
+impl From<bark::round::refresh_proof::Verdict> for RefreshCosignerVerdict {
+	fn from(v: bark::round::refresh_proof::Verdict) -> Self {
+		Self { safe: v.safe(), status: v.status.as_str().into(), verified_identities: v.verified_identities.iter().map(ToString::to_string).collect(),
+			trusted_count: v.trusted_count, required_count: v.required_count }
+	}
+}
+
 /// A VTXO together with its current wallet state.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 pub struct WalletVtxoInfo {
+	/// The locally evaluated cosigner policy, when queried through the wallet.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refresh_cosigners: Option<RefreshCosignerVerdict>,
 	/// The VTXO details.
 	#[serde(flatten)]
 	pub vtxo: VtxoInfo,
@@ -207,9 +232,23 @@ pub struct WalletVtxoInfo {
 	pub expiry_payout: Option<ExpiryPayoutStateInfo>,
 }
 
+impl WalletVtxoInfo {
+	/// Read verified evidence in one wallet query and preserve the caller's ordering.
+	pub async fn for_wallet_vtxos(wallet: &bark::Wallet, vtxos: &[bark::WalletVtxo]) -> anyhow::Result<Vec<Self>> {
+		let ids: Vec<_> = vtxos.iter().map(|v| v.id()).collect();
+		let mut verdicts = wallet.refresh_cosigner_verdicts(&ids).await?;
+		Ok(vtxos.iter().map(|v| {
+			let mut info = Self::from(v);
+			info.refresh_cosigners = verdicts.remove(&v.id()).map(Into::into);
+			info
+		}).collect())
+	}
+}
+
 impl<'a> From<&'a bark::WalletVtxo> for WalletVtxoInfo {
 	fn from(v: &'a bark::WalletVtxo) -> Self {
 		WalletVtxoInfo {
+			refresh_cosigners: None,
 			vtxo: VtxoInfo {
 				id: v.id(),
 				amount: v.amount(),

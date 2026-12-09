@@ -19,6 +19,7 @@ use cln_rpc::plugins::hold::hold_client::HoldClient;
 
 use crate::{fee_estimator, utils, vtxopool};
 use crate::secret::Secret;
+pub use crate::round::refresh_cosigners::{Config as RefreshCosignerConfig, Endpoint as RefreshCosignerEndpoint};
 
 
 /// Maximum accepted value for [Config::nb_round_nonces]
@@ -398,6 +399,8 @@ pub struct Config {
 	#[serde(with = "utils::serde::duration")]
 	pub round_sign_time: Duration,
 	pub nb_round_nonces: usize,
+	/// Require external global cosigners for each refresh tree.
+	pub refresh_cosigners: Option<RefreshCosignerConfig>,
 	/// The maximum number of outputs of a single round participation.
 	///
 	/// Must fit in a round, so at most `4 ^ nb_round_nonces`.
@@ -709,6 +712,23 @@ impl Config {
 	pub fn validate(&self) -> anyhow::Result<()> {
 		self.bitcoind.validate()?;
 		self.fees.validate()?;
+		if let Some(policy) = &self.refresh_cosigners {
+			if self.cosigners.is_some() {
+				bail!("choose either cosigners or refresh_cosigners, not both");
+			}
+			policy.validate(self.network)?;
+			ensure!(
+				!self.round_sign_time.is_zero() && !self.round_submit_time.is_zero(),
+				"Invalid configuration: refresh_cosigners requires positive round_sign_time and round_submit_time",
+			);
+			let depth = u32::try_from(self.nb_round_nonces)
+				.context("Invalid configuration: nb_round_nonces out of range")?;
+			ensure!(
+				4usize.checked_pow(depth).is_some(),
+				"Invalid configuration: nb_round_nonces ({}) exceeds supported refresh tree size",
+				self.nb_round_nonces,
+			);
+		}
 
 		if self.board_trust_confirmations == 0 {
 			bail!("Invalid configuration: board_trust_confirmations must be at least 1");
@@ -1240,6 +1260,18 @@ mod test {
 		cfg.bitcoind.cookie = Some(".cookie".into());
 		cfg.network = bitcoin::Network::Bitcoin;
 		cfg.validate().unwrap();
+
+		cfg.refresh_cosigners = Some(RefreshCosignerConfig {
+			minimum: 1,
+			expiry_warning_blocks: None,
+			signers: vec![RefreshCosignerEndpoint {
+				identity: cosigners.pubkeys[0],
+				url: "https://signer.example.com".into(),
+			}],
+		});
+		assert!(cfg.validate().unwrap_err().to_string().contains("choose either cosigners"));
+		cfg.refresh_cosigners = None;
+
 		cfg.cosigners.as_mut().unwrap().allow_insecure = true;
 		cfg.validate().expect_err("plain http on mainnet");
 		cfg.cosigners.as_mut().unwrap().allow_insecure = false;

@@ -114,10 +114,6 @@ pub struct UnsignedFundingTx {
 }
 
 impl UnsignedFundingTx {
-	pub fn psbt(&self) -> &Psbt {
-		&self.psbt
-	}
-
 	/// The unsigned transaction.
 	pub fn unsigned_tx(&self) -> &Transaction {
 		&self.psbt.unsigned_tx
@@ -145,31 +141,8 @@ impl UnsignedFundingTx {
 		self.pinned_input
 	}
 
-	pub fn sign(self, wallet: &mut PersistedWallet) -> anyhow::Result<SignedFundingTx> {
-		match wallet.finish_tx(self.psbt().clone()) {
-			Ok(tx) => Ok(SignedFundingTx {
-				tx,
-				txid: self.txid,
-				fee: self.fee(),
-				_pinned_input: self.pinned_input,
-				_extra_inputs: self._extra_inputs,
-			}),
-			Err(e) => bail!("Failed to sign funding transaction: {:?}", e),
-		}
+	/// Keep every funding input reserved until the round and its broadcast are durable.
+	pub fn sign(&self, wallet: &mut PersistedWallet) -> anyhow::Result<Transaction> {
+		wallet.finish_tx(self.psbt.clone()).context("failed to sign round funding transaction")
 	}
 }
-
-pub struct SignedFundingTx {
-	pub tx: Transaction,
-	pub txid: Txid,
-	pub fee: Amount,
-	/// Held only for its Drop impl: releases the locks on theinputs
-	/// when this `SignedFundingTx` is dropped (e.g. on round restart).
-	pub _pinned_input: WalletUtxoGuard,
-	pub _extra_inputs: WalletUtxosGuard,
-}
-
-
-
-
-

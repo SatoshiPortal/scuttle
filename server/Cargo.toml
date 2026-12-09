@@ -32,6 +32,7 @@ anyhow.workspace = true
 serde.workspace = true
 
 # INTERNAL
+scuttle-snot = { package = "snot-protocol", git = "https://github.com/SatoshiPortal/cosignerd.git", rev = "3676d8fec49b9496ff1a76afbf095d0ced8fad9c" }
 thiserror.workspace = true
 tokio-postgres.workspace = true
 bytes.workspace = true

@@ -55,6 +55,7 @@ async fn broadcast_hashes_do_not_authorize_round_status_queries() {
 		let foreign = RoundParticipationStatusAttestation::new(hash, &other_mailbox).serialize();
 		for attestation in [vec![], foreign] {
 			let status = observer.round_participation_status(protos::RoundParticipationStatusRequest {
+				refresh_proof_vtxo_id: None,
 				unlock_hash: hash.serialize(),
 				attestation,
 			}).await.expect_err("status without the owner's attestation");

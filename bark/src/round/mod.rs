@@ -2,6 +2,8 @@
 //! Round State Machine
 //!
 
+pub mod refresh_proof;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::iter;
@@ -195,6 +197,7 @@ impl fmt::Display for RoundFlowKind {
 /// round attempt until we see another attempt we participated in confirm or
 /// we gain confidence that the failed attempt will never confirm.
 pub struct RoundState {
+	pub(crate) cosigner_retry_at: Option<u64>,
 	/// Round is fully done
 	pub(crate) done: bool,
 
@@ -237,6 +240,7 @@ impl RoundState {
 			new_vtxos: Vec::new(),
 			sent_forfeit_sigs: false,
 			done: false,
+			cosigner_retry_at: None,
 		}
 	}
 
@@ -253,6 +257,7 @@ impl RoundState {
 			new_vtxos: Vec::new(),
 			sent_forfeit_sigs: false,
 			done: false,
+			cosigner_retry_at: None,
 		}
 	}
 
@@ -279,6 +284,11 @@ impl RoundState {
 			RoundFlowState::NonInteractivePending { scheduled_height, .. } => scheduled_height,
 			_ => None,
 		}
+	}
+
+	/// Unix time reported by the captain for its next cosigner-quorum retry.
+	pub fn cosigner_retry_at(&self) -> Option<u64> {
+		if matches!(self.flow, RoundFlowState::NonInteractivePending { .. }) { self.cosigner_retry_at } else { None }
 	}
 
 	/// the unlock hash if already known
@@ -796,7 +806,8 @@ impl RoundState {
 					wallet, &self.participation, &mut self.movement_id, unlock_hash, scheduled_height,
 				).await.context("error progressing delegated round")?;
 				match progress {
-					HarkProgressResult::RoundPending => {
+					HarkProgressResult::RoundPending { retry_at } => {
+						self.cosigner_retry_at = retry_at;
 						// Only an answer counts as the margin check. After an
 						// error, the next sync asks again.
 						if let Some(height) = scheduled_height && before_height {
@@ -876,6 +887,7 @@ impl RoundState {
 
 				ensure!(!self.new_vtxos.is_empty() && self.new_vtxos.len() == self.participation.outputs.len(),
 					"stored round does not contain all requested outputs");
+				check_standard_replacements(&self.new_vtxos)?;
 
 				if !self.sent_forfeit_sigs {
 					hark_cosign_leaves(
@@ -1361,6 +1373,13 @@ fn supports_cosigner_strategy(negotiated: u64, fresh: u64) -> bool {
 	})
 }
 
+fn check_standard_replacements(outputs: &[Vtxo<Full>]) -> anyhow::Result<()> {
+	for vtxo in outputs {
+		vtxo.check_standard().with_context(|| format!("nonstandard replacement VTXO {}", vtxo.id()))?;
+	}
+	Ok(())
+}
+
 /// Check that a new round VTXO is valid up to its terminal hash-locked
 /// transition, and that this transition is locked by `unlock_hash`
 ///
@@ -1546,7 +1565,7 @@ async fn check_funding_tx_confirmations(
 }
 
 enum HarkProgressResult {
-	RoundPending,
+	RoundPending { retry_at: Option<u64> },
 	RoundNotFound,
 	/// A scheduled participation got its movement. Store the state, then
 	/// progress it again to lock the inputs.
@@ -1577,6 +1596,7 @@ async fn progress_delegated(
 	let (mut srv, ark_info) = wallet.require_server().await?;
 
 	let resp = match srv.client.round_participation_status(protos::RoundParticipationStatusRequest {
+		refresh_proof_vtxo_id: None,
 		unlock_hash: unlock_hash.to_byte_array().to_vec(),
 		attestation: RoundParticipationStatusAttestation::new(
 			unlock_hash, &wallet.mailbox_keypair(),
@@ -1595,7 +1615,7 @@ async fn progress_delegated(
 
 	if status == protos::RoundParticipationStatus::RoundPartPending {
 		trace!("Hark round still pending");
-		return Ok(HarkProgressResult::RoundPending);
+		return Ok(HarkProgressResult::RoundPending { retry_at: resp.cosigner_retry_at });
 	}
 
 	let funding_tx_bytes = resp.round_funding_tx
@@ -1656,6 +1676,12 @@ async fn progress_delegated(
 	)
 		.context("new VTXOs received from server don't match our participation")?;
 
+	check_standard_replacements(&new_vtxos)?;
+
+	for vtxo in &new_vtxos {
+		wallet.remember_refresh_origin(unlock_hash, vtxo).await;
+	}
+
 	Ok(HarkProgressResult::Issued { funding_tx, new_vtxos })
 }
 
@@ -1671,6 +1697,7 @@ async fn fetch_finished_round(
 	let (mut srv, ark_info) = wallet.require_server().await?;
 
 	let resp = match srv.client.round_participation_status(protos::RoundParticipationStatusRequest {
+		refresh_proof_vtxo_id: None,
 		unlock_hash: unlock_hash.to_byte_array().to_vec(),
 		attestation: RoundParticipationStatusAttestation::new(
 			unlock_hash, &wallet.mailbox_keypair(),
@@ -1696,6 +1723,7 @@ async fn fetch_finished_round(
 		tip, wallet.inner.config.vtxo_exit_margin,
 	).context("new VTXOs received from server don't match our participation")?;
 
+	check_standard_replacements(&new_vtxos)?;
 	Ok(Some((funding_tx, new_vtxos)))
 }
 
@@ -2399,6 +2427,7 @@ impl Wallet {
 		let (mut srv, ark_info) = self.require_server().await?;
 		let resp = match srv.client.round_participation_status(
 			protos::RoundParticipationStatusRequest {
+				refresh_proof_vtxo_id: None,
 				unlock_hash: unlock_hash.to_byte_array().to_vec(),
 				attestation: RoundParticipationStatusAttestation::new(
 					unlock_hash, &self.mailbox_keypair(),
@@ -2440,11 +2469,18 @@ impl Wallet {
 		// The participation was already completed by an earlier sync: the
 		// state is removed once its outputs are in the wallet, so a replayed
 		// completion message must not resurrect it.
-		for vtxo in output_vtxos.iter() {
-			if self.inner.db.get_wallet_vtxo(vtxo.id()).await?.is_some() {
-				return Ok(());
+		let mut imported = false;
+		for vtxo in &output_vtxos {
+			if let Some(local) = self.inner.db.get_full_vtxo(vtxo.id()).await? {
+				imported = true;
+				if local.unlock_hash() == Some(unlock_hash) && local.server_pubkey() == ark_info.server_pubkey &&
+					local.chain_anchor() == vtxo.chain_anchor() && local.user_pubkey().is_some() &&
+					self.pubkey_keypair(&local.user_pubkey().expect("checked")).await?.is_some() {
+					self.remember_refresh_origin(unlock_hash, &local).await;
+				}
 			}
 		}
+		if imported { return Ok(()); }
 
 		info!("Recovering delegated round participation with unlock hash {}", unlock_hash);
 
@@ -3226,6 +3262,29 @@ mod test {
 			.expect("vtxos with room for a unilateral exit should be accepted");
 		assert!(check_output_vtxos_exitable(&vtxos, BlockHeight::new(100_971), BlockDelta::new(12), BlockDelta::new(6)).is_err(),
 			"vtxos without room for a unilateral exit must be rejected");
+	}
+
+	#[test]
+	fn handoff_checks_every_replacements_exit_path() {
+		let key = || Keypair::new(&SECP, &mut rand::thread_rng());
+		let user = key();
+		let requests = [10_000, 100].map(|sats| VtxoRequest {
+			policy: VtxoPolicy::new_pubkey(user.public_key()), amount: Amount::from_sat(sats),
+		});
+		let hash = UnlockHash::hash(&[7; 32]);
+		let (tree, funding) = ark::test_util::build_signed_tree(
+			HashlockVersion::V1, requests, &key(), &key(), &key(), hash,
+		);
+		let bad = tree.into_cached_tree().output_vtxos().find(|v| v.amount() == Amount::from_sat(10_000)).unwrap();
+		check_vtxo_fails_hash_lock(&funding, &bad, hash).expect("valid unfinished replacement");
+		assert!(matches!(bad.check_standard(), Err(ark::vtxo::VtxoStandardnessError::DustSibling { .. })));
+		let good = ark::test_util::VTXO_VECTORS.round1_vtxo.clone();
+		check_standard_replacements(std::slice::from_ref(&good)).unwrap();
+		let id = bad.id();
+		let err = check_standard_replacements(&[good, bad.clone()]).unwrap_err();
+		assert!(err.to_string().contains(&id.to_string()));
+		// A matching preimage cannot settle an unsigned replacement.
+		assert!(unlock_round_outputs(&mut [bad], &funding, [7; 32]).is_err());
 	}
 
 	#[test]

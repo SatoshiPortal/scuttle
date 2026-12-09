@@ -498,6 +498,7 @@ async fn expiry_payout_cancelled_refresh_keeps_its_preimage() {
 	}).await.unwrap();
 	let mailbox = wallet.client().await.mailbox_keypair();
 	let request = protos::RoundParticipationStatusRequest {
+		refresh_proof_vtxo_id: None,
 		unlock_hash: hash.to_byte_array().to_vec(),
 		attestation: RoundParticipationStatusAttestation::new(hash, &mailbox).serialize(),
 	};
@@ -507,6 +508,7 @@ async fn expiry_payout_cancelled_refresh_keeps_its_preimage() {
 	assert!(issued.unlock_preimage.is_none());
 	let unknown = ark::tree::signed::UnlockHash::from_byte_array([42; 32]);
 	let error = rpc.round_participation_status(protos::RoundParticipationStatusRequest {
+		refresh_proof_vtxo_id: None,
 		unlock_hash: unknown.to_byte_array().to_vec(),
 		attestation: RoundParticipationStatusAttestation::new(unknown, &mailbox).serialize(),
 	}).await.unwrap_err();

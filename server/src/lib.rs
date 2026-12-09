@@ -69,7 +69,7 @@ use futures::Stream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-use tracing::{debug, info, trace, warn};
+use tracing::{info, trace, warn};
 
 use ark::{ProtocolEncoding, ServerVtxoPolicy, Vtxo, VtxoId, VtxoPolicy, VtxoRequest};
 use ark::vtxo::Full;
@@ -166,6 +166,8 @@ impl Stream for RoundEventStream {
 }
 
 pub struct RoundHandle {
+	/// Cumulative count of due outputs committed during admission.
+	delegated_due: tokio::sync::watch::Sender<u64>,
 	round_event_tx: broadcast::Sender<Arc<RoundEvent>>,
 	last_round_event: parking_lot::Mutex<Option<Arc<RoundEvent>>>,
 	round_input_tx: mpsc::UnboundedSender<(RoundInput, oneshot::Sender<anyhow::Error>)>,
@@ -212,6 +214,8 @@ impl RoundHandle {
 pub struct Server {
 	config: Config,
 	db: database::Db,
+	refresh_cosigners: Option<Arc<round::refresh_cosigners::Pool>>,
+	refresh_retry_at: parking_lot::RwLock<Option<SystemTime>>,
 	server_key: Secret<Keypair>,
 	server_pubkey: PublicKey, // public key part of former
 	/// The key used for unblinding unified mailbox ids
@@ -435,6 +439,14 @@ impl Server {
 			Keypair::from_secret_key(&SECP, &xpriv.private_key)
 		};
 
+		let refresh_cosigners = cfg.refresh_cosigners.as_ref().map(|c| -> anyhow::Result<_> {
+			let path = bip32::DerivationPath::from_str("m/2'/2'")?;
+			let coordinator = master_xpriv.derive_priv(&SECP, &path)?.to_keypair(&SECP);
+			round::refresh_cosigners::Pool::new(c, cfg.network, coordinator,
+				&[server_key.public_key(), mailbox_key.public_key(), ephemeral_master_key.public_key()],
+				cfg.nb_round_nonces, cfg.round_sign_time, cfg.round_submit_time)
+		}).transpose()?;
+
 		// *******************
 		// * START PROCESSES *
 		// *******************
@@ -504,8 +516,11 @@ impl Server {
 		let (round_trigger_tx, round_trigger_rx) = tokio::sync::mpsc::channel(1);
 
 		let srv = Server {
+			refresh_cosigners,
+			refresh_retry_at: Default::default(),
 			rounds_wallet,
 			rounds: RoundHandle {
+				delegated_due: tokio::sync::watch::Sender::new(0),
 				round_event_tx,
 				last_round_event: parking_lot::Mutex::new(None),
 				round_input_tx,

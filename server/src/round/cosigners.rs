@@ -16,15 +16,39 @@ use tracing::{debug, warn};
 
 use ark::musig::{self, AggregatedNonce, PartialSignature, PublicNonce};
 use ark::tree::signed::UnsignedVtxoTree;
-use snot_protocol::protocol::CosignResponse;
+use ark::vtxo::refresh::RefreshSignerEvidence;
 
 use crate::Server;
 use crate::cosigners::{self, Cosigner};
 use crate::telemetry::TimedRoundStep;
 
+/// The signer selected for this attempt and the protocol it speaks.
+pub enum Signer {
+	Registry(Arc<Cosigner>),
+	Refresh(PublicKey),
+}
+
+impl Signer {
+	pub fn identity(&self) -> PublicKey {
+		match self {
+			Self::Registry(client) => client.pubkey,
+			Self::Refresh(identity) => *identity,
+		}
+	}
+}
+
+/// Only refresh_v1 signers provide output receipts. A registry signature is
+/// sufficient for its round but cannot stand in for a refresh proof.
+pub struct SigningResponse {
+	pub partial_sigs: Vec<PartialSignature>,
+	pub evidence: Option<RefreshSignerEvidence>,
+}
+
+pub type SigningTasks = JoinSet<(usize, anyhow::Result<SigningResponse>)>;
+
 /// Dropped before it signed, the session is ended at its cosigner.
 pub struct CosignerSession {
-	pub cosigner: Arc<Cosigner>,
+	pub signer: Signer,
 	/// The session's ephemeral key, one of the tree's global cosign pubkeys.
 	pub session_pubkey: PublicKey,
 	pub pub_nonces: Vec<PublicNonce>,
@@ -43,7 +67,8 @@ impl Drop for CosignerSession {
 		let Ok(runtime) = tokio::runtime::Handle::try_current() else {
 			return;
 		};
-		let cosigner = self.cosigner.clone();
+		let Signer::Registry(ref client) = self.signer else { return; };
+		let cosigner = client.clone();
 		let session = self.session_pubkey;
 		runtime.spawn(async move {
 			match cosigner.abort(musig::pubkey_to(session)).await {
@@ -85,7 +110,7 @@ pub async fn open_sessions(
 	let opened = join_all(pubkeys.iter().map(async |pubkey| {
 		let (cosigner, session) = cosigners.open_session(*pubkey, nb_nonces).await?;
 		Ok::<_, anyhow::Error>(CosignerSession {
-			cosigner,
+			signer: Signer::Registry(cosigner),
 			session_pubkey: musig::pubkey_from(session.session_pubkey),
 			pub_nonces: session.nonces,
 			part_sigs: CosignerPartSigs::Pending,
@@ -98,8 +123,8 @@ pub async fn open_sessions(
 		// a session refused here is ended as it is dropped
 		let res = res.and_then(|s| {
 			if s.pub_nonces.len() != nb_nonces {
-				bail!("cosigner at {} sent {} nonces, asked for {}",
-					s.cosigner.domain, s.pub_nonces.len(), nb_nonces,
+				bail!("cosigner {} sent {} nonces, asked for {}",
+					s.signer.identity(), s.pub_nonces.len(), nb_nonces,
 				);
 			}
 			if pubkeys_in_use.contains(&s.session_pubkey)
@@ -130,9 +155,9 @@ pub fn report_sessions(srv: &Server, sessions: &[CosignerSession]) {
 	};
 	for session in sessions {
 		match session.part_sigs {
-			CosignerPartSigs::Signed(_) => cosigners.signed(session.cosigner.pubkey),
+			CosignerPartSigs::Signed(_) => cosigners.signed(session.signer.identity()),
 			CosignerPartSigs::Failed | CosignerPartSigs::Pending => {
-				cosigners.failed(session.cosigner.pubkey);
+				cosigners.failed(session.signer.identity());
 			},
 		}
 	}
@@ -144,7 +169,7 @@ pub fn start_cosigning(
 	sessions: &[CosignerSession],
 	tree: &UnsignedVtxoTree,
 	agg_nonces: &[AggregatedNonce],
-) -> JoinSet<(usize, anyhow::Result<CosignResponse>)> {
+) -> SigningTasks {
 	let mut ret = JoinSet::new();
 	if sessions.is_empty() {
 		return ret;
@@ -153,13 +178,14 @@ pub fn start_cosigning(
 	let req = Arc::new(cosigners::cosign_request(tree, agg_nonces));
 	for (idx, session) in sessions.iter().enumerate() {
 		let req = req.clone();
-		let cosigner = session.cosigner.clone();
+		let Signer::Registry(ref client) = session.signer else { continue; };
+		let cosigner = client.clone();
 		let session_pubkey = musig::pubkey_to(session.session_pubkey);
 		ret.spawn(async move {
 			// a panic over a cosigner's answer must not reach the round coordinator
 			let res = AssertUnwindSafe(cosigner.cosign(session_pubkey, &req)).catch_unwind().await
 				.unwrap_or_else(|_| Err(anyhow!("cosign request panicked")));
-			(idx, res)
+			(idx, res.map(|r| SigningResponse { partial_sigs: r.partial_sigs, evidence: None }))
 		});
 	}
 	ret
