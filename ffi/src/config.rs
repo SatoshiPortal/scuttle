@@ -48,6 +48,16 @@ impl From<bark::AutoRefreshStrategy> for AutoRefreshStrategy {
 	}
 }
 
+/// Independent wallet policy for verifying delegated refreshes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "wasm-web", derive(tsify::Tsify), serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct RefreshCosigners {
+	pub minimum: u16,
+	/// Hex-encoded BIP340 x-only or compressed public keys.
+	pub identities: Vec<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(
 	feature = "wasm-web",
@@ -114,6 +124,9 @@ pub struct Config {
 	/// wallet is opened or created.
 	#[cfg_attr(feature = "wasm-web", tsify(optional))]
 	pub vtxo_key_gap_limit: Option<u32>,
+	#[cfg_attr(feature = "wasm-web", tsify(optional))]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	pub refresh_cosigners: Option<RefreshCosigners>,
 }
 
 /// Prints `bitcoind_pass` as `<redacted>`.
@@ -140,6 +153,7 @@ impl std::fmt::Debug for Config {
 			lightning_receive_claim_retries,
 			user_agent,
 			vtxo_key_gap_limit,
+			refresh_cosigners,
 		} = self;
 		let redact = |s: &Option<String>| s.as_ref().map(|_| "<redacted>");
 		f.debug_struct("Config")
@@ -162,6 +176,7 @@ impl std::fmt::Debug for Config {
 			.field("lightning_receive_claim_retries", lightning_receive_claim_retries)
 			.field("user_agent", user_agent)
 			.field("vtxo_key_gap_limit", vtxo_key_gap_limit)
+			.field("refresh_cosigners", refresh_cosigners)
 			.finish()
 	}
 }
@@ -237,6 +252,13 @@ impl Config {
 			ret.vtxo_key_gap_limit = limit;
 		}
 
+		if let Some(policy) = self.refresh_cosigners {
+			let keys = policy.identities.iter().map(|k| ark::vtxo::refresh::RefreshCosignerPolicy::parse_identity(k))
+				.collect::<Result<Vec<_>, _>>().map_err(|e| format!("invalid cosigner identity: {e}"))?;
+			ret.refresh_cosigners = Some(ark::vtxo::refresh::RefreshCosignerPolicy::new(
+				policy.minimum, keys,
+			).map_err(str::to_owned)?);
+		}
 		Ok(ret)
 	}
 }
@@ -274,6 +296,7 @@ mod tests {
 			lightning_receive_claim_retries: None,
 			user_agent: None,
 			vtxo_key_gap_limit: None,
+			refresh_cosigners: None,
 		}
 	}
 

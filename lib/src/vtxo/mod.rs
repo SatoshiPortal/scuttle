@@ -56,6 +56,7 @@
 pub mod policy;
 pub mod raw;
 pub(crate) mod genesis;
+pub mod refresh;
 mod validation;
 
 pub use self::validation::VtxoValidationError;

@@ -32,6 +32,8 @@ anyhow.workspace = true
 serde.workspace = true
 
 # INTERNAL
+snot-protocol = { git = "https://github.com/SatoshiPortal/cosignerd.git", rev = "8d50acbf7e16bd182d82f453dc00e35915aef12e" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 thiserror.workspace = true
 tokio-postgres.workspace = true
 bytes.workspace = true
@@ -94,6 +96,8 @@ json-subscriber.workspace = true
 console-subscriber = { version = "0.5.0", optional = true }
 
 [features]
+# Enables deterministic process loss in the isolated round recovery integration test.
+round-crash-test = []
 tokio-console = ["dep:console-subscriber", "tokio/tracing"]
 
 [dev-dependencies]

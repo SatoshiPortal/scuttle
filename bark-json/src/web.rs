@@ -952,6 +952,9 @@ impl From<RoundFlowKind> for RoundFlowState {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 pub struct PendingRoundInfo {
+	/// When the captain expects to retry after failing to reach the cosigner threshold (Unix seconds).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cosigner_retry_at: Option<u64>,
 	/// Unique identifier for the round
 	pub id: u32,
 	/// the current status of the round
@@ -979,6 +982,7 @@ impl PendingRoundInfo {
 		let funding_tx = state.state().funding_tx();
 		Self {
 			id: state.id().0,
+			cosigner_retry_at: state.state().cosigner_retry_at(),
 			status: match sync_result {
 				Ok(status) => status.into(),
 				Err(e) => RoundStatus::SyncError {

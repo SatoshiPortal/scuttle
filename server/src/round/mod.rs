@@ -1,3 +1,4 @@
+pub mod cosigners;
 pub mod forfeit;
 pub mod funding;
 
@@ -19,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, trace, warn};
 
 use ark::vtxo::Full;
+use ark::vtxo::refresh::RefreshSignerEvidence;
 use ark::{
 	ProtocolEncoding, SignedVtxoRequest, Vtxo, VtxoId, VtxoPolicy, VtxoRequest,
 };
@@ -37,7 +39,6 @@ use server_log::{LogMsg, RoundVtxoCreated};
 use server_rpc::MAX_NB_ROUND_PARTICIPATION_INPUTS;
 
 use crate::database::rounds::{StoredRoundOutput, StoredRoundParticipation};
-use crate::database::tree::VtxoTreeUpdate;
 use crate::database::VtxoState;
 use crate::{check_max_amount, telemetry, Server, SECP};
 use crate::secret::Secret;
@@ -188,7 +189,13 @@ fn check_round_inputs_spendable(
 
 #[derive(Clone)]
 pub struct RoundData {
+	/// Static upper bound on round outputs (config + expiry-payout cap).
+	/// Participations larger than this can never fit in any round.
 	max_output_vtxos: usize,
+	/// Dynamic upper bound for the current attempt (also bounded by live
+	/// refresh cosigner limits). Participations exceeding only this cap are
+	/// deferred rather than permanently deleted.
+	admissible_output_vtxos: usize,
 	max_participation_outputs: usize,
 	nb_vtxo_nonces: usize,
 	max_vtxo_amount: Option<Amount>,
@@ -327,6 +334,8 @@ pub struct CollectingPayments {
 	round_data: RoundData,
 
 	round_attempt_challenge: Challenge,
+	reservations: Option<cosigners::Reservations>,
+	excluded_signers: HashSet<PublicKey>,
 
 	/// All inputs that have participated in the previous attempt.
 	locked_inputs: OwnedVtxoFluxGuard,
@@ -361,6 +370,8 @@ impl CollectingPayments {
 		CollectingPayments {
 			round_data,
 			round_attempt_challenge: Challenge::generate(),
+			reservations: None,
+			excluded_signers: HashSet::new(),
 			locked_inputs,
 			allowed_inputs,
 
@@ -380,9 +391,21 @@ impl CollectingPayments {
 		}
 	}
 
+	fn reserve_cosigners(&mut self, srv: &Server, delegated_outputs: usize, retry: bool, deadline: tokio::time::Instant) {
+		if let Some(pool) = &srv.refresh_cosigners {
+			let leaves = self.all_outputs.len()
+				.saturating_add(delegated_outputs)
+				.min(self.round_data.admissible_output_vtxos);
+			pool.reserve_for(&mut self.reservations,
+				sha256::Hash::from_byte_array(self.round_attempt_challenge.inner()), &self.excluded_signers,
+				leaves, retry, deadline.into_std(),
+			);
+		}
+	}
+
 	/// Whether this round has no room left for participations.
 	fn is_full(&self) -> bool {
-		self.turned_away || self.all_outputs.len() == self.round_data.max_output_vtxos
+		self.turned_away || self.all_outputs.len() >= self.round_data.admissible_output_vtxos
 	}
 
 	fn first_attempt(&self) -> bool {
@@ -514,11 +537,11 @@ impl CollectingPayments {
 
 	/// Fails if this round has no room left for `nb_outputs` more outputs.
 	fn check_room_for_outputs(&mut self, nb_outputs: usize) -> anyhow::Result<()> {
-		if self.all_outputs.len() + nb_outputs > self.round_data.max_output_vtxos {
+		if self.all_outputs.len() + nb_outputs > self.round_data.admissible_output_vtxos {
 			warn!("Got payment we don't have space for, dropping");
 			server_rslog!(FullRound, self.round_step,
 				nb_outputs: self.all_outputs.len(),
-				max_output_vtxos: self.round_data.max_output_vtxos,
+				max_output_vtxos: self.round_data.admissible_output_vtxos,
 			);
 			self.turned_away = true;
 			bail!("not enough outputs left in this round, try next round");
@@ -605,10 +628,10 @@ impl CollectingPayments {
 		}).is_none(), "duplicate unlock hash");
 
 		// Check whether our round is full.
-		if self.all_outputs.len() == self.round_data.max_output_vtxos {
+		if self.all_outputs.len() >= self.round_data.admissible_output_vtxos {
 			server_rslog!(FullRound, self.round_step,
 				nb_outputs: self.all_outputs.len(),
-				max_output_vtxos: self.round_data.max_output_vtxos,
+				max_output_vtxos: self.round_data.admissible_output_vtxos,
 			);
 			self.proceed = true;
 		}
@@ -655,10 +678,10 @@ impl CollectingPayments {
 		}).is_none(), "duplicate delegated unlock hash");
 
 		// Check whether our round is full.
-		if self.all_outputs.len() == self.round_data.max_output_vtxos {
+		if self.all_outputs.len() >= self.round_data.admissible_output_vtxos {
 			server_rslog!(FullRound, self.round_step,
 				nb_outputs: self.all_outputs.len(),
-				max_output_vtxos: self.round_data.max_output_vtxos,
+				max_output_vtxos: self.round_data.admissible_output_vtxos,
 			);
 			self.proceed = true;
 		}
@@ -686,7 +709,26 @@ impl CollectingPayments {
 		}
 
 		self.validate_payment_data(challenge, &input_ids, &vtxo_requests)?;
+		for output in &vtxo_requests {
+			cosigners::check_participant_keys(srv.refresh_cosigners.as_deref(), &output.vtxo, Some(output.cosign_pubkey))
+				.badarg("invalid output keys")?;
+		}
 		self.check_room_for_outputs(vtxo_requests.len())?;
+		if let Some(pool) = &srv.refresh_cosigners {
+			let unlock_hash = sha256::Hash::hash(&unlock_preimage);
+			let proposed = vtxo_requests.iter().map(|r| VtxoLeafSpec {
+				vtxo: r.vtxo.clone(),
+				cosign_pubkey: Some(r.cosign_pubkey),
+				unlock_hash,
+			}).collect::<Vec<_>>();
+			let all = self.all_outputs.iter().map(|p| &p.req)
+				.chain(proposed.iter())
+				.collect::<Vec<_>>();
+			if !pool.can_admit(&self.excluded_signers, all.into_iter()) {
+				self.turned_away = true;
+				bail!("round cosigner request size limit reached, try next round");
+			}
+		}
 
 		let flux_guard = srv.vtxos_in_flux.try_lock(&input_ids)
 			.map_err(|e| { client_rslog!(RoundUserVtxoInFlux, self.round_step, vtxo: e.id); e })
@@ -756,6 +798,8 @@ impl CollectingPayments {
 
 		for output in &participation.outputs {
 			// A participation stored before the submit check existed would fail the whole round.
+			cosigners::check_participant_keys(srv.refresh_cosigners.as_deref(), &output.vtxo_request, None)
+				.map_err(ProcessHarkParticipationError::BadParticipation)?;
 			check_leaf_keys(&output.vtxo_request, None, self.round_data.server_pubkey, &[])
 				.context("invalid output keys")
 				.map_err(ProcessHarkParticipationError::BadParticipation)?;
@@ -795,14 +839,41 @@ impl CollectingPayments {
 				nb_outputs, self.round_data.max_output_vtxos,
 			)));
 		}
-		if self.all_outputs.len() + nb_outputs > self.round_data.max_output_vtxos {
+		// Exceeds the dynamic cosigner cap for this attempt, not the static limit:
+		// defer instead of deleting the pending participation.
+		if nb_outputs > self.round_data.admissible_output_vtxos {
+			return Err(ProcessHarkParticipationError::OutsideRetry);
+		}
+		if self.all_outputs.len() + nb_outputs > self.round_data.admissible_output_vtxos {
 			warn!("Got payment we don't have space for, dropping");
 			server_rslog!(FullRound, self.round_step,
 				nb_outputs: self.all_outputs.len(),
-				max_output_vtxos: self.round_data.max_output_vtxos,
+				max_output_vtxos: self.round_data.admissible_output_vtxos,
 			);
 			self.turned_away = true;
 			return Err(ProcessHarkParticipationError::RoundFull);
+		}
+		// For delegated-only rounds, `admissible_output_vtxos` (from `peer_leaf_cap`)
+		// is already an O(1) conservative bound; only run the exact tree-size check
+		// when interactive leaves (which add per-leaf cosign pubkeys) are present.
+		if let Some(pool) = &srv.refresh_cosigners
+			&& !self.inputs_per_cosigner.is_empty()
+		{
+			let proposed = participation.outputs.iter().map(|o| VtxoLeafSpec {
+				vtxo: o.vtxo_request.clone(),
+				cosign_pubkey: None,
+				unlock_hash: participation.unlock_hash,
+			}).collect::<Vec<_>>();
+			let all = self.all_outputs.iter().map(|p| &p.req)
+				.chain(proposed.iter())
+				.collect::<Vec<_>>();
+			if !pool.can_admit(&self.excluded_signers, all.into_iter()) {
+				if self.all_outputs.is_empty() {
+					return Err(ProcessHarkParticipationError::OutsideRetry);
+				}
+				self.turned_away = true;
+				return Err(ProcessHarkParticipationError::RoundFull);
+			}
 		}
 
 		// These two checks keep a delegated participation out of this round
@@ -849,9 +920,7 @@ impl CollectingPayments {
 			// This means we're not trying first time and we filter inputs.
 			if let Some(bad) = input_ids.iter().find(|i| !allowed.contains(&i)) {
 				client_rslog!(RoundUserVtxoNotAllowed, self.round_step, vtxo: *bad);
-				return Err(ProcessHarkParticipationError::BadParticipation(
-					anyhow!("input vtxo {} has been banned for this round", bad)
-				));
+				return Err(ProcessHarkParticipationError::OutsideRetry);
 			}
 		}
 
@@ -896,9 +965,9 @@ impl CollectingPayments {
 	pub async fn register_all_delegated_participations(
 		&mut self,
 		srv: &Server,
+		tip: BlockHeight,
 	) {
 		//TODO(stevenroose) do this streamingly to avoid allocation
-		let tip = srv.sync_manager.chain_tip().height;
 		let parts = match srv.db.read(async |t| t.get_all_pending_round_participations(tip).await).await {
 			Ok(p) => p,
 			Err(e) => {
@@ -932,7 +1001,7 @@ impl CollectingPayments {
 			match self.process_delegated_participation(srv, part).await {
 				Ok(()) => {},
 				// NB we already slog this when producing an error
-				Err(ProcessHarkParticipationError::RoundFull) => continue,
+				Err(ProcessHarkParticipationError::RoundFull | ProcessHarkParticipationError::OutsideRetry) => continue,
 				Err(ProcessHarkParticipationError::Superseded) => {
 					debug!("Skipping hArk round participation for unlock hash {}: \
 						superseded by a newer submission", unlock_hash,
@@ -983,7 +1052,7 @@ impl CollectingPayments {
 			block_height = tracing::field::Empty,
 		)
 	)]
-	async fn progress(mut self, srv: &Server) -> Result<SigningVtxoTree, RoundError> {
+	async fn progress(mut self, srv: &Server, closed_at: std::time::Instant) -> Result<SigningVtxoTree, RoundError> {
 		let tip = srv.chain_tip().height;
 		let expiry_height = tip + srv.config.vtxo_lifetime;
 
@@ -1027,12 +1096,34 @@ impl CollectingPayments {
 			});
 		}
 
+		let selected = if let Some(pool) = &srv.refresh_cosigners {
+			let mut reserved = HashSet::from([srv.server_pubkey.x_only_public_key().0, self.cosign_key.x_only_public_key().0]);
+			for output in &self.all_outputs {
+				reserved.extend(output.req.vtxo.policy.user_pubkey().into_iter().chain(output.req.cosign_pubkey)
+					.map(|pk| pk.x_only_public_key().0));
+			}
+			pool.select(self.reservations.take().unwrap_or_default(), closed_at, reserved,
+				self.all_outputs.iter().map(|p| &p.req),
+			).map_err(|e| {
+				let earliest = self.all_inputs.values().map(|v| v.expiry_height()).min();
+				let margin = srv.config.refresh_cosigners.as_ref().and_then(|p| p.expiry_warning_blocks);
+				if earliest.zip(margin).is_some_and(|(height, margin)| height <= tip + margin) {
+					error!(earliest_expiry = ?earliest, %tip, "Deferred refresh approaching input expiry");
+				} else {
+					warn!(earliest_expiry = ?earliest, %tip, "Deferred refresh waiting for cosigners");
+				}
+				RoundError::QuorumUnavailable(e)
+			})?
+		} else { Vec::new() };
+		if srv.refresh_cosigners.is_some() { *srv.refresh_retry_at.write() = None; }
+		let global_keys: Vec<_> = std::iter::once(self.cosign_key.public_key())
+			.chain(selected.iter().map(|s| s.evidence.session)).collect();
 		let mut vtxos_spec = VtxoTreeSpec::new(
 			self.all_outputs.iter().map(|p| p.req.clone()).collect(),
 			srv.server_pubkey,
 			expiry_height,
 			srv.config.vtxo_exit_delta,
-			vec![self.cosign_key.public_key()],
+			global_keys,
 		).context("error constructing VTXO tree")
 			.map_err(RoundError::Recoverable)?;
 		if srv.config.round_legacy_hashlock_clauses {
@@ -1068,9 +1159,9 @@ impl CollectingPayments {
 					.map(|pk| (pk, r.nonces.clone().expect("can't have cosign pk but no nonces")))
 			})
 			.collect::<HashMap<_, _>>();
-		let res = vtxos_spec.calculate_cosign_agg_nonces(
-			&user_cosign_nonces, &[&cosign_pub_nonces],
-		);
+		let global_nonces: Vec<_> = std::iter::once(&cosign_pub_nonces)
+			.chain(selected.iter().map(|s| &s.nonces)).collect();
+		let res = vtxos_spec.calculate_cosign_agg_nonces(&user_cosign_nonces, &global_nonces);
 		let cosign_agg_nonces = match res {
 			Ok(n) => n,
 			Err(e) => return Err(RoundError::Recoverable(anyhow!(
@@ -1086,16 +1177,25 @@ impl CollectingPayments {
 
 		let round_step = self.next_step(RoundStep::SendingVtxoProposal);
 
-		// Send out a vtxo proposal to signers.
-		srv.rounds.broadcast_event(RoundEvent::VtxoProposal(VtxoProposal {
+		let proposal = RoundEvent::VtxoProposal(VtxoProposal {
 			round_seq: round_step.round_seq(),
 			attempt_seq: round_step.attempt_seq(),
 			unsigned_round_tx: funding_tx.unsigned_tx().clone(),
 			vtxos_spec: vtxos_spec.clone(),
 			cosign_agg_nonces: cosign_agg_nonces.clone(),
-		}));
+		});
+		let outstanding = selected.iter().map(|s| s.evidence.identity).collect();
+		let (unsigned_vtxo_tree, external_jobs) = if let Some(pool) = &srv.refresh_cosigners {
+			let tree = vtxos_spec.into_unsigned_tree(funding_tx.tree_outpoint());
+			let jobs = pool.sign(selected, &tree, &cosign_agg_nonces).map_err(RoundError::QuorumUnavailable)?;
+			srv.rounds.broadcast_event(proposal);
+			(tree, jobs)
+		} else {
+			// Preserve the original admission-to-proposal path for installations without cosigners.
+			srv.rounds.broadcast_event(proposal);
+			(vtxos_spec.into_unsigned_tree(funding_tx.tree_outpoint()), Default::default())
+		};
 
-		let unsigned_vtxo_tree = vtxos_spec.into_unsigned_tree(funding_tx.tree_outpoint());
 		// proceed if no leaves need cosigning
 		let proceed = unsigned_vtxo_tree.nb_cosigned_leaves() == 0;
 
@@ -1108,6 +1208,9 @@ impl CollectingPayments {
 			.collect::<Vec<_>>();
 
 		Ok(SigningVtxoTree {
+			attempt: sha256::Hash::from_byte_array(self.round_attempt_challenge.inner()),
+			external_jobs, outstanding, excluded_signers: self.excluded_signers,
+			external_signatures: HashMap::new(), external_evidence: Vec::new(),
 			rounds_wallet: srv.rounds_wallet.clone(),
 			round_data: self.round_data,
 			expiry_height,
@@ -1140,6 +1243,8 @@ impl CollectingPayments {
 
 enum ProcessHarkParticipationError {
 	RoundFull,
+	/// A request outside this retry can still be included in the next round.
+	OutsideRetry,
 	BadParticipation(anyhow::Error),
 	/// The participation was replaced by a newer submission over its inputs
 	/// between the round reading it and locking its inputs.
@@ -1153,6 +1258,12 @@ enum ProcessHarkParticipationError {
 }
 
 pub struct SigningVtxoTree {
+	attempt: sha256::Hash,
+	external_jobs: cosigners::Signatures,
+	outstanding: HashSet<PublicKey>,
+	excluded_signers: HashSet<PublicKey>,
+	external_signatures: HashMap<PublicKey, Vec<musig::PartialSignature>>,
+	external_evidence: Vec<RefreshSignerEvidence>,
 	rounds_wallet: InstrumentedLock<PersistedWallet>,
 
 	round_data: RoundData,
@@ -1186,6 +1297,17 @@ pub struct SigningVtxoTree {
 	round_step: TimedRoundStep,
 
 	proceed: bool,
+}
+
+/// The integration test places a one-shot marker in its own temporary datadir.
+/// Exiting the process skips Drop, just as losing the process at this boundary would.
+#[cfg(feature = "round-crash-test")]
+fn crash_round_for_test(srv: &Server, point: &str) {
+	let marker = srv.config.data_dir.join(".test-round-crash");
+	if std::fs::read_to_string(&marker).is_ok_and(|value| value == point) {
+		std::fs::remove_file(marker).expect("remove one-shot crash marker");
+		std::process::exit(86);
+	}
 }
 
 impl SigningVtxoTree {
@@ -1240,12 +1362,12 @@ impl SigningVtxoTree {
 	}
 
 	/// Also returns the inputs of the cosigners that didn't sign.
-	fn restart(self) -> (CollectingPayments, HashSet<VtxoId>) {
+	fn restart(self, srv: &Server, external_failure: bool) -> (CollectingPayments, HashSet<VtxoId>) {
 		let mut allowed_inputs = self.all_inputs.keys().copied().collect::<HashSet<_>>();
 		// A participation lists its inputs under each of its cosigners.
 		let mut withheld = HashSet::new();
 		for (pk, vtxos) in self.inputs_per_cosigner.iter() {
-			if !self.cosign_part_sigs.contains_key(pk) {
+			if !external_failure && !self.cosign_part_sigs.contains_key(pk) {
 				// Disallow all inputs by this cosigner.
 				server_rslog!(DroppingLateVtxoSignatureVtxos, self.round_step,
 					disallowed_vtxos: vtxos.clone(),
@@ -1256,14 +1378,22 @@ impl SigningVtxoTree {
 				withheld.extend(vtxos.iter().copied());
 			}
 		}
-		let next = CollectingPayments::new(
+		let mut round_data = self.round_data;
+		round_data.admissible_output_vtxos = round_data.max_output_vtxos;
+		if let Some(cap) = srv.refresh_cosigners.as_ref()
+			.and_then(|p| p.max_admissible_leaves(&self.excluded_signers))
+		{
+			round_data.admissible_output_vtxos = round_data.max_output_vtxos.min(cap);
+		}
+		let mut next = CollectingPayments::new(
 			self.round_step.round_seq(),
 			self.round_step.attempt_seq() + 1,
-			self.round_data,
+			round_data,
 			self.locked_inputs,
 			Some(allowed_inputs),
 			Some(self.funding_tx.into_pinned_input()),
 		);
+		next.excluded_signers = self.excluded_signers;
 		(next, withheld)
 	}
 
@@ -1290,63 +1420,59 @@ impl SigningVtxoTree {
 			&self.cosign_pub_nonces,
 			&srv_cosign_sigs,
 		), Ok(()));
+		let mut partials = vec![&srv_cosign_sigs];
+		for key in self.unsigned_vtxo_tree.spec.global_cosign_pubkeys.iter().skip(1) {
+			partials.push(self.external_signatures.get(key).ok_or_else(||
+				RoundError::QuorumUnavailable(anyhow!("missing external signature for {}", key)))?);
+		}
 		let cosign_sigs = self.unsigned_vtxo_tree.combine_partial_signatures(
-			&self.cosign_agg_nonces,
-			&self.cosign_part_sigs,
-			&[&srv_cosign_sigs],
-		).expect("failed to combine partial vtxo cosign signatures: should have checked partials");
-		debug_assert_eq!(self.unsigned_vtxo_tree.verify_cosign_sigs(&cosign_sigs), Ok(()));
+			&self.cosign_agg_nonces, &self.cosign_part_sigs, &partials,
+		).map_err(|e| RoundError::Recoverable(anyhow!("invalid aggregate signature: {}", e)))?;
+		if srv.refresh_cosigners.is_some() {
+			self.unsigned_vtxo_tree.verify_cosign_sigs(&cosign_sigs)
+				.map_err(|e| RoundError::Recoverable(anyhow!("invalid signed tree: {}", e)))?;
+		} else {
+			debug_assert_eq!(self.unsigned_vtxo_tree.verify_cosign_sigs(&cosign_sigs), Ok(()));
+		}
 
 		// Construct the final signed vtxo tree.
 		let signed_vtxos = create_signed_vtxo_tree(&mut self, cosign_sigs);
 
-		// Persist round to database before signing and broadcasting.
-		persist_round(&mut self, srv, &signed_vtxos).await?;
-
-		// Sign the funding tx.
+		#[cfg(feature = "round-crash-test")]
+		crash_round_for_test(srv, "before_funding_signature");
 		let signed_round_tx = {
 			let mut wallet = self.rounds_wallet.lock().await;
-			self.funding_tx.sign(&mut wallet)
-				.map_err(|e| RoundError::Recoverable(e))?
+			self.funding_tx.sign(&mut wallet).map_err(RoundError::Recoverable)?
 		};
-
-		// Persist the signed funding tx to the database.
-		let update = VtxoTreeUpdate::new()
-			.upsert_funding_tx(&signed_round_tx.tx);
-		let signed_tx = signed_round_tx.tx.clone();
-		srv.db.write(async |t| {
-			t.execute_vtxo_tree_update(update).await?;
-			t.update_round_funding_tx(&signed_tx).await
-		}).await.map_err(|e| RoundError::Fatal(e.context("failed to persist signed funding tx")))?;
+		#[cfg(feature = "round-crash-test")]
+		crash_round_for_test(srv, "after_funding_signature");
+		persist_round(&mut self, srv, &signed_vtxos, &signed_round_tx).await?;
+		#[cfg(feature = "round-crash-test")]
+		crash_round_for_test(srv, "after_database_commit");
 
 		let finished = RoundFinished {
 			round_seq: self.round_step.round_seq(),
 			attempt_seq: self.round_step.attempt_seq(),
 			cosign_sigs: signed_vtxos.spec.cosign_sigs.clone(),
-			signed_round_tx: signed_round_tx.tx.clone(),
+			signed_round_tx: signed_round_tx.clone(),
 		};
 
 		// Persist the signed tx to BDK wallet.
 		{
 			let mut wallet_lock = self.rounds_wallet.lock().await;
-			wallet_lock.commit_tx(&signed_round_tx.tx);
-			if let Err(e) = wallet_lock.persist().await {
+			wallet_lock.commit_tx(&signed_round_tx);
+			if let Err(e) = wallet_lock.persist_round_funding(self.funding_tx.txid()).await {
 				warn!("Failed to persist BDK wallet to db: {:?}", e);
 			}
 		}
 
-		// Broadcast the transaction.
-		let confirm_target = srv.nursery_confirm_target();
-		let broadcast = srv.tx_nursery.broadcast_tx(
-			signed_round_tx.tx, NurseryTxKind::Round, confirm_target,
-		).await;
-		if let Err(e) = broadcast {
-			warn!("Failed to broadcast round tx: {:?}", e);
-		}
+		srv.tx_nursery.broadcast(&signed_round_tx, NurseryTxKind::Round).await;
+		#[cfg(feature = "round-crash-test")]
+		crash_round_for_test(srv, "after_broadcast");
 
 		server_rslog!(BroadcastRoundFundingTx, self.round_step,
-			txid: signed_round_tx.txid,
-			round_tx_fee: signed_round_tx.fee,
+			txid: self.funding_tx.txid(),
+			round_tx_fee: self.funding_tx.fee(),
 		);
 
 		// Why here and not in set_round_metrics: that function runs once per
@@ -1431,7 +1557,7 @@ fn recoverable_persist_error(error: &anyhow::Error) -> bool {
 }
 
 #[tracing::instrument(
-	skip(state, srv, signed_vtxos),
+	skip(state, srv, signed_vtxos, signed_funding_tx),
 	name = "Persist",
 	fields(
 		{ telemetry::ATTRIBUTE_ROUND_SEQ } = %state.round_step.round_seq(),
@@ -1444,6 +1570,7 @@ async fn persist_round(
 	state: &mut SigningVtxoTree,
 	srv: &Server,
 	signed_vtxos: &CachedSignedVtxoTree,
+	signed_funding_tx: &bitcoin::Transaction,
 ) -> Result<(), RoundError> {
 	let round_step = state.round_step.proceed(RoundStep::Persist);
 	state.round_step = round_step;
@@ -1472,75 +1599,78 @@ async fn persist_round(
 			);
 		}
 	}
+	let proof = srv.refresh_cosigners.as_ref().map(|pool| {
+		let signers = mem::take(&mut state.external_evidence);
+		pool.proof(state.attempt, state.funding_tx.tree_outpoint(), signers, srv.server_key.leak_ref())
+	});
 	let result = srv.db.write(async |t| {
 		t.finish_round(
 			round_step.round_seq(),
-			unsigned_funding_tx,
+			signed_funding_tx,
+			proof,
 			state.all_inputs.keys().copied(),
 			signed_vtxos,
+			&state.output_mailbox_ids,
 			&state.interactive_participants,
-			&owner_bindings,
-		).await?;
+			&owner_bindings).await?;
 
 		// Post participations to mailboxes for wallet recovery support.
 		// This is done after the round is persisted so VTXOs exist in the DB.
 		// Skip VTXOs without a mailbox id (padding) or unlock hash.
-		let participations = signed_vtxos.output_vtxos().zip(state.output_mailbox_ids.iter())
-			.filter_map(|(vtxo, mailbox_id)| Some(((*mailbox_id)?, vtxo.unlock_hash()?)))
+		let participations = signed_vtxos.spec.spec.iter_vtxos().zip(&state.output_mailbox_ids)
+			.filter_map(|(leaf, mailbox)| Some(((*mailbox)?, leaf.unlock_hash)))
 			.collect::<Vec<_>>();
-		match t.store_round_participations_in_mailbox(participations.iter().copied()).await {
-			Ok(Some(cp)) => {
-				let mailbox_ids = participations.iter().map(|(m, _)| *m).collect::<HashSet<_>>();
-				for mailbox_id in mailbox_ids {
-					srv.mailbox_manager.notify(mailbox_id, cp);
-				}
-				trace!("Posted {} round participations to mailboxes", participations.len());
-			},
-			Ok(None) => {},
-			Err(e) => {
-				warn!("Failed to post round participations to mailboxes: {:#}", e);
-			},
-		}
-
-		Ok(())
+		let checkpoint = t.store_round_participations_in_mailbox(participations.iter().copied()).await?;
+		t.upsert_nursery_tx(signed_funding_tx, NurseryTxKind::Round, srv.nursery_confirm_target()).await?;
+		Ok(checkpoint.map(|cp| {
+			let mailboxes = participations.into_iter().map(|(mailbox, _)| mailbox).collect::<HashSet<_>>();
+			(mailboxes, cp)
+		}))
 	}).await;
 
 	telemetry::set_round_step_duration(round_step);
 
-	if let Err(e) = result {
-		// The transaction rolled back before funding was published, so the
-		// round can end safely. An expiry decision can take an input while
-		// the round collects signatures, as an on-chain exit can. An output
-		// that the server cannot bind to an owner mailbox fails the round,
-		// not the server.
-		if recoverable_persist_error(&e) {
-			return Err(RoundError::Recoverable(e));
+	let notification = match result {
+		Ok(notification) => notification,
+		Err(e) => {
+			// The transaction rolled back before funding was published, so the
+			// round can end safely. An expiry decision can take an input while
+			// the round collects signatures, as an on-chain exit can. An output
+			// that the server cannot bind to an owner mailbox fails the round,
+			// not the server.
+			if recoverable_persist_error(&e) {
+				return Err(RoundError::Recoverable(e));
+			}
+			// An input can exit onchain while we collect signatures. A rejected
+			// input is only returned after a rollback, so nothing was stored.
+			if e.downcast_ref::<BadArgument>().is_some() {
+				return Err(RoundError::Recoverable(e.context("round input no longer spendable")));
+			}
+
+			server_rslog!(FatalStoringRound, round_step,
+				error: format!("{:?}", e),
+				unsigned_funding_tx: serialize(unsigned_funding_tx),
+				vtxo_tree: signed_vtxos.spec.serialize(),
+				input_vtxos: state.all_inputs.keys().copied().collect(),
+			);
+
+			return Err(RoundError::Fatal(e));
+		},
+	};
+	if let Some((mailbox_ids, cp)) = notification {
+		for mailbox_id in mailbox_ids {
+			srv.mailbox_manager.notify(mailbox_id, cp);
 		}
-		// An input can exit onchain while we collect signatures. A rejected
-		// input is only returned after a rollback, so nothing was stored.
-		if e.downcast_ref::<BadArgument>().is_some() {
-			return Err(RoundError::Recoverable(e.context("round input no longer spendable")));
-		}
-
-		server_rslog!(FatalStoringRound, round_step,
-			error: format!("{:?}", e),
-			unsigned_funding_tx: serialize(unsigned_funding_tx),
-			vtxo_tree: signed_vtxos.spec.serialize(),
-			input_vtxos: state.all_inputs.keys().copied().collect(),
-		);
-
-		Err(RoundError::Fatal(e))
-	} else {
-		server_rslog!(RoundFinished, round_step,
-			txid: state.funding_tx.txid(),
-			vtxo_expiry_block_height: state.expiry_height,
-			nb_input_vtxos: state.all_inputs.len(),
-			nb_output_vtxos: signed_vtxos.nb_leaves(),
-			total_output_amount: signed_vtxos.spec.spec.total_required_value(),
-		);
-
-		Ok(())
 	}
+	server_rslog!(RoundFinished, round_step,
+		txid: state.funding_tx.txid(),
+		vtxo_expiry_block_height: state.expiry_height,
+		nb_input_vtxos: state.all_inputs.len(),
+		nb_output_vtxos: signed_vtxos.nb_leaves(),
+		total_output_amount: signed_vtxos.spec.spec.total_required_value(),
+	);
+
+	Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1655,6 +1785,7 @@ impl RoundState {
 
 #[derive(Debug)]
 enum RoundError {
+	QuorumUnavailable(anyhow::Error),
 	/// An error occurred, but we can just restart.
 	Recoverable(anyhow::Error),
 	/// A fatal error occurred that we can't recover from. Halt operations.
@@ -1686,7 +1817,7 @@ enum RoundAttemptResult {
 
 enum ReceivePaymentsResult {
 	Empty,
-	Proceed,
+	Proceed(std::time::Instant),
 }
 
 enum ReceiveSignaturesResult {
@@ -1718,11 +1849,15 @@ async fn perform_round(
 	if srv.config.expiry_payouts {
 		max_output_vtxos = max_output_vtxos.min(crate::database::Tx::MAX_PAYOUT_MAILBOXES_PER_ROOT);
 	}
+	let admissible_output_vtxos = srv.refresh_cosigners.as_ref()
+		.and_then(|p| p.max_admissible_leaves(&HashSet::new()))
+		.map_or(max_output_vtxos, |cap| max_output_vtxos.min(cap));
 	let round_data = RoundData {
 		// The maximum number of output vtxos per round based on the max number
 		// of vtxo tree nonces we require users to provide.
 		//TODO(stevenroose) should probably reverse the config here
 		max_output_vtxos,
+		admissible_output_vtxos,
 		max_participation_outputs: srv.config.max_round_participation_outputs,
 		nb_vtxo_nonces: srv.config.nb_round_nonces,
 		max_vtxo_amount: srv.config.max_vtxo_amount,
@@ -1762,15 +1897,54 @@ async fn receive_payments(
 	srv: &Server,
 	round_input_rx: &mut mpsc::UnboundedReceiver<(RoundInput, oneshot::Sender<anyhow::Error>)>,
 	round_state: &mut RoundState,
+	deadline: tokio::time::Instant,
 ) -> ReceivePaymentsResult {
 	let state = round_state.collecting_payments();
 	let round_step = state.next_step(RoundStep::ReceivePayments);
 
-	tokio::pin! { let timeout = tokio::time::sleep(srv.config.round_submit_time); }
+	// Check the persisted delegated queue concurrently with interactive registration.
+	// The lookup and reservations share the admission window announced to clients.
+	let protected = srv.refresh_cosigners.is_some();
+	let retry = protected && (srv.refresh_retry_at.read().is_some() || state.allowed_inputs.is_some());
+	if retry {
+		state.reserve_cosigners(srv, 0, true, deadline);
+	}
+	let mut queued_outputs = 0usize;
+	let mut new_outputs = 0usize;
+	let mut check_queue = protected;
+	let max_outputs = state.round_data.admissible_output_vtxos;
+	// Subscribe before the query so arrivals after its snapshot grow the
+	// reservation. An arrival observed in both counts can only overreserve.
+	let mut arrivals = protected.then(|| srv.rounds.delegated_due.subscribe());
+	let initial = arrivals.as_mut().map(|rx| *rx.borrow_and_update()).unwrap_or(0);
+	// Snapshot tip once for admission so a new block mid-window cannot pull
+	// newly-due scheduled participations beyond what was reserved.
+	let admission_tip = srv.chain_tip().height;
+	let due = async {
+		srv.db.read(async |t| t.count_due_round_outputs(admission_tip, max_outputs).await).await
+	};
+	tokio::pin!(due);
+	tokio::pin! { let timeout = tokio::time::sleep_until(deadline); }
 	'receive: loop {
 		tokio::select! {
 			() = &mut timeout => {
 				break 'receive
+			},
+			_ = async { arrivals.as_mut().unwrap().changed().await }, if protected => {
+				let total = *arrivals.as_mut().unwrap().borrow_and_update();
+				new_outputs = usize::try_from(total.wrapping_sub(initial)).unwrap_or(usize::MAX);
+				state.reserve_cosigners(srv, queued_outputs.saturating_add(new_outputs), retry, deadline);
+			},
+			result = &mut due, if check_queue => {
+				check_queue = false;
+				match result {
+					Ok(0) => {},
+					Ok(outputs) => {
+						queued_outputs = outputs;
+						state.reserve_cosigners(srv, queued_outputs.saturating_add(new_outputs), retry, deadline);
+					},
+					Err(e) => warn!("Failed to check due refresh requests: {e:#}"),
+				}
 			},
 			input = round_input_rx.recv() => {
 				let (input, tx) = input.expect("broken channel");
@@ -1798,18 +1972,27 @@ async fn receive_payments(
 					continue 'receive;
 				}
 
-				if state.proceed {
+				state.reserve_cosigners(srv, queued_outputs.saturating_add(new_outputs), retry, deadline);
+				if state.proceed && srv.refresh_cosigners.as_deref().is_none_or(|pool| {
+					pool.has_ready_quorum(state.reservations.as_ref(), state.all_outputs.iter().map(|p| &p.req))
+				}) {
 					break 'receive;
 				}
 			}
 		}
 	}
 
+	// Stop background cosigner reservation tasks before capturing `closed_at`
+	// so late renewals cannot evict ready sessions after early exit.
+	if let Some(res) = state.reservations.as_mut() {
+		res.shutdown_jobs().await;
+	}
+	let closed_at = std::time::Instant::now().min(deadline.into_std());
 	// after the interactive sign-ups, also add our delegated participations
 	//
 	// This order is load-bearing: it is what gives interactive participations
 	// priority on a contested input. See process_delegated_participation.
-	state.register_all_delegated_participations(srv)
+	state.register_all_delegated_participations(srv, admission_tip)
 		.await;
 
 	let input_volume = state.total_input_amount();
@@ -1837,7 +2020,7 @@ async fn receive_payments(
 		*srv.rounds.next_round_time.write() = SystemTime::now();
 	}
 
-	ReceivePaymentsResult::Proceed
+	ReceivePaymentsResult::Proceed(closed_at)
 }
 
 /// Ban the inputs of cosigners that withheld their vtxo signatures.
@@ -1873,34 +2056,76 @@ async fn receive_vtxo_signatures(
 ) -> ReceiveSignaturesResult {
 	let round_step = round_state.signing_vtxo_tree().next_step(RoundStep::ReceiveVtxoSignatures);
 
+	let mut external_jobs = mem::take(&mut round_state.signing_vtxo_tree().external_jobs);
 	tokio::pin! { let timeout = tokio::time::sleep(srv.config.round_sign_time); }
 	'receive: loop {
-		if round_state.proceed() {
+		if round_state.proceed() && external_jobs.is_empty() {
 			break 'receive;
 		}
 		tokio::select! {
+			// Consume completed responses first if the deadline fired in the same poll.
+			biased;
+			Some(response) = external_jobs.join_next(), if !external_jobs.is_empty() => {
+				let state = round_state.signing_vtxo_tree();
+				let (identity, result) = match response {
+					Ok(r) => r,
+					Err(e) => return ReceiveSignaturesResult::Abandoned(RoundResult::Err(
+						RoundError::QuorumUnavailable(anyhow!("cosigner task failed: {}", e)),
+					)),
+				};
+				state.outstanding.remove(&identity);
+				let verified = result.and_then(|(session, partials)| {
+					state.unsigned_vtxo_tree.verify_global_cosign_partial_sigs(session.evidence.session,
+						&state.cosign_agg_nonces, &session.nonces, &partials)
+						.map_err(|e| anyhow!("invalid partial signature: {}", e))?;
+					state.external_signatures.insert(session.evidence.session, partials);
+					state.external_evidence.push(session.evidence);
+					Ok(())
+				});
+				if let Err(e) = verified {
+					warn!(%identity, error = %e, "Selected refresh cosigner failed");
+					state.excluded_signers.insert(identity);
+					if srv.refresh_cosigners.as_ref()
+						.is_some_and(|pool| !pool.has_quorum_capacity(&state.excluded_signers))
+					{
+						return ReceiveSignaturesResult::Abandoned(RoundResult::Err(
+							RoundError::QuorumUnavailable(anyhow!(
+								"fewer than minimum refresh cosigners remain after failure of {}",
+								identity,
+							)),
+						));
+					}
+					let old = mem::replace(round_state, RoundState::Finished(RoundResult::Empty));
+					let (new, _) = old.into_signing_vtxo_tree().restart(srv, true);
+					return ReceiveSignaturesResult::Retry(RoundState::CollectingPayments(new));
+				}
+			},
 			_ = &mut timeout => {
 				warn!("Timed out receiving vtxo partial signatures.");
-				server_rslog!(RestartMissingVtxoSigs, round_step);
-				let old_state = std::mem::replace(round_state, RoundState::Finished(RoundResult::Empty));
-				let (new, withheld) = old_state.into_signing_vtxo_tree().restart();
+				let old = mem::replace(round_state, RoundState::Finished(RoundResult::Empty));
+				let mut signing = old.into_signing_vtxo_tree();
+				let external_failure = !signing.outstanding.is_empty();
+				signing.excluded_signers.extend(signing.outstanding.drain());
+				if srv.refresh_cosigners.as_ref()
+					.is_some_and(|pool| !pool.has_quorum_capacity(&signing.excluded_signers))
+				{
+					return ReceiveSignaturesResult::Abandoned(RoundResult::Err(
+						RoundError::QuorumUnavailable(anyhow!(
+							"fewer than minimum refresh cosigners remain after timeout",
+						)),
+					));
+				}
+				let (new, withheld) = signing.restart(srv, external_failure);
 				ban_withheld_inputs(srv, &withheld).await;
-				let need_new_round = new.need_new_round();
-				*round_state = RoundState::CollectingPayments(new);
-
-				if need_new_round {
+				server_rslog!(RestartMissingVtxoSigs, round_step);
+				if new.need_new_round() {
 					server_rslog!(NeedNewRound, round_step,
 						max_round_sign_time: srv.config.round_sign_time,
 					);
-
-					let old_state = std::mem::replace(round_state, RoundState::Finished(RoundResult::Empty));
-					let finished = old_state.into_finished(RoundResult::Abandoned);
-					telemetry::set_round_state(finished.kind());
-
-					return ReceiveSignaturesResult::Abandoned(finished.result().unwrap());
+					telemetry::set_round_state(RoundState::Finished(RoundResult::Abandoned).kind());
+					return ReceiveSignaturesResult::Abandoned(RoundResult::Abandoned);
 				}
-
-				return ReceiveSignaturesResult::Retry(std::mem::replace(round_state, RoundState::Finished(RoundResult::Empty)));
+				return ReceiveSignaturesResult::Retry(RoundState::CollectingPayments(new));
 			},
 			input = round_input_rx.recv() => {
 				let state = round_state.signing_vtxo_tree();
@@ -1927,9 +2152,6 @@ async fn receive_vtxo_signatures(
 					continue 'receive;
 				}
 
-				if round_state.proceed() {
-					break 'receive;
-				}
 			}
 		}
 	}
@@ -1964,6 +2186,7 @@ async fn perform_round_attempt(
 
 	telemetry::set_round_attempt(state.attempt_seq());
 
+	let admission_deadline = tokio::time::Instant::now() + srv.config.round_submit_time;
 	srv.rounds.broadcast_event(RoundEvent::Attempt(RoundAttempt {
 		round_seq,
 		attempt_seq: state.attempt_seq(),
@@ -1976,16 +2199,14 @@ async fn perform_round_attempt(
 	telemetry::set_round_step_duration(state.round_step);
 
 	// Start receiving payments.
-	match receive_payments(srv, round_input_rx, &mut round_state).await {
+	let closed_at = match receive_payments(srv, round_input_rx, &mut round_state, admission_deadline).await {
 		ReceivePaymentsResult::Empty => {
 			round_state = round_state.into_finished(RoundResult::Empty);
 			telemetry::set_round_state(round_state.kind());
 			return RoundAttemptResult::Finished(round_state.result().unwrap());
 		},
-		ReceivePaymentsResult::Proceed => {
-			// Continue with the rest of the attempt
-		},
-	}
+		ReceivePaymentsResult::Proceed(at) => at,
+	};
 
 	// ****************************************************************
 	// * Vtxo tree construction and signing
@@ -1993,7 +2214,7 @@ async fn perform_round_attempt(
 	// * - We will always store vtxo tx data from top to bottom,
 	// *   meaning from the root tx down to the leaves.
 	// ****************************************************************
-	round_state = match round_state.into_collecting_payments().progress(srv).await {
+	round_state = match round_state.into_collecting_payments().progress(srv, closed_at).await {
 		Ok(s) => RoundState::SigningVtxoTree(s),
 		Err(e) => {
 			round_state = RoundState::Finished(RoundResult::Err(e));
@@ -2010,7 +2231,9 @@ async fn perform_round_attempt(
 			return RoundAttemptResult::Retry(new_state);
 		},
 		ReceiveSignaturesResult::Abandoned(result) => {
-			return RoundAttemptResult::Finished(result);
+			let round_state = RoundState::Finished(result);
+			telemetry::set_round_state(round_state.kind());
+			return RoundAttemptResult::Finished(round_state.result().unwrap());
 		},
 		ReceiveSignaturesResult::Proceed => {
 			// Continue with final stage
@@ -2099,6 +2322,7 @@ pub async fn run_round_coordinator(
 				srv.rounds.broadcast_event(RoundEvent::Finished(finished));
 			},
 			RoundResult::Empty => {
+				if srv.refresh_cosigners.is_some() { *srv.refresh_retry_at.write() = None; }
 				trace!("Round {} was empty, broadcasting failure", round_seq);
 				srv.rounds.broadcast_event(RoundEvent::Failed(RoundFailed { round_seq }));
 			},
@@ -2108,6 +2332,14 @@ pub async fn run_round_coordinator(
 				srv.rounds.broadcast_event(RoundEvent::Failed(RoundFailed { round_seq }));
 				*srv.rounds.next_round_time.write() = SystemTime::now();
 				continue;
+			},
+			RoundResult::Err(RoundError::QuorumUnavailable(e)) => {
+				let delay = srv.config.round_interval.max(Duration::from_secs(1));
+				let retry_at = SystemTime::now() + delay;
+				*srv.rounds.next_round_time.write() = retry_at;
+				*srv.refresh_retry_at.write() = Some(retry_at);
+				warn!(retry_after = ?delay, "Round {} deferred: {:#}", round_seq, e);
+				srv.rounds.broadcast_event(RoundEvent::Failed(RoundFailed { round_seq }));
 			},
 			// Internal error, retry at the next round time so a persistent
 			// error doesn't make us spin.
@@ -2225,6 +2457,8 @@ impl Server {
 		let refresh_height = scheduled_height.unwrap_or(chain_tip);
 		validate_payment_amounts(&input_vtxos, outputs.iter())?;
 		for output in &outputs {
+			cosigners::check_participant_keys(self.refresh_cosigners.as_deref(), &output.vtxo_request, None)
+				.badarg("invalid output keys")?;
 			check_leaf_keys(&output.vtxo_request, None, self.server_pubkey, &[])
 				.badarg("invalid output keys")?;
 		}
@@ -2281,6 +2515,11 @@ impl Server {
 				user_agent.as_deref(),
 			).await
 		}).await?;
+
+		let live_tip = self.chain_tip().height;
+		if self.refresh_cosigners.is_some() && scheduled_height.is_none_or(|height| height <= live_tip) {
+			self.rounds.delegated_due.send_modify(|total| *total = total.wrapping_add(outputs.len() as u64));
+		}
 
 		slog!(DelegatedRoundParticipationRegistered,
 			input_vtxos: input_ids, unlock_hash, scheduled_height,
@@ -2339,6 +2578,7 @@ mod tests {
 	fn create_collecting_payments(max_output_vtxos: usize) -> CollectingPayments {
 		let round_data = RoundData {
 			max_output_vtxos: max_output_vtxos,
+			admissible_output_vtxos: max_output_vtxos,
 			max_participation_outputs: max_output_vtxos,
 			nb_vtxo_nonces: max_output_vtxos / 3 + 1, // add 1 for rounding
 			max_vtxo_amount: None,

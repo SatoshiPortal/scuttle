@@ -529,12 +529,16 @@ pub struct SerdeRoundState<'a> {
 	#[serde(with = "ark::encode::serde::cow::vec")]
 	new_vtxos: Cow<'a, [Vtxo<Full>]>,
 	sent_forfeit_sigs: bool,
+	// MessagePack stores these fields positionally. New optional fields belong at the end.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	cosigner_retry_at: Option<u64>,
 }
 
 impl<'a> From<&'a RoundState> for SerdeRoundState<'a> {
 	fn from(state: &'a RoundState) -> Self {
 		Self {
 			done: state.done,
+			cosigner_retry_at: state.cosigner_retry_at,
 			participation: (&state.participation).into(),
 			movement_id: state.movement_id,
 			flow: (&state.flow).into(),
@@ -548,6 +552,7 @@ impl<'a> From<SerdeRoundState<'a>> for RoundState {
 	fn from(state: SerdeRoundState<'a>) -> Self {
 		Self {
 			done: state.done,
+			cosigner_retry_at: state.cosigner_retry_at,
 			participation: state.participation.into(),
 			movement_id: state.movement_id,
 			flow: state.flow.into(),
@@ -565,6 +570,25 @@ mod test {
 	use crate::round::RoundFlowState;
 	use crate::vtxo::VtxoState;
 	use super::{SerdeAttemptState, SerdeRoundFlowState};
+
+	#[test]
+	fn retry_hint_preserves_positional_round_state() {
+		use std::borrow::Cow;
+		use super::{SerdeRoundParticipation, SerdeRoundState};
+		let part = SerdeRoundParticipation {
+			inputs: Cow::Borrowed(&[]), outputs: vec![], unblinded_mailbox_id: None,
+		};
+		// The six-field encoding written by wallets before refresh proofs.
+		let legacy = rmp_serde::to_vec(&(false, part, None::<u64>,
+			SerdeRoundFlowState::InteractivePending, Vec::<u8>::new(), false)).unwrap();
+		let mut state: SerdeRoundState = rmp_serde::from_slice(&legacy).unwrap();
+		assert_eq!(state.cosigner_retry_at, None);
+		assert_eq!(rmp_serde::to_vec(&state).unwrap(), legacy);
+		state.cosigner_retry_at = Some(12345);
+		let stored = rmp_serde::to_vec(&state).unwrap();
+		let restored: SerdeRoundState = rmp_serde::from_slice(&stored).unwrap();
+		assert_eq!(restored.cosigner_retry_at, Some(12345));
+	}
 
 	#[test]
 	/// Each struct stored as JSON in the database should have test to check for backwards compatibility

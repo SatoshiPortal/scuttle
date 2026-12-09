@@ -575,6 +575,10 @@ async fn inner_main(cli: Cli) -> anyhow::Result<()> {
 			if !no_sync {
 				info!("Syncing wallet...");
 				wallet.sync().await;
+				// A one-shot process can exit as soon as this command prints.
+				if let Err(e) = wallet.sync_refresh_cosigner_proofs().await {
+					debug!("Refresh cosigner evidence is unavailable: {e:#}");
+				}
 			}
 
 			let mut vtxos = if all {
@@ -591,7 +595,7 @@ async fn inner_main(cli: Cli) -> anyhow::Result<()> {
 				}
 			});
 
-			output_json(&vtxos.iter().map(WalletVtxoInfo::from).collect::<Vec<_>>());
+			output_json(&WalletVtxoInfo::for_wallet_vtxos(&wallet, &vtxos).await?);
 		},
 		Command::RawVtxo { vtxo_id } => {
 			let v = wallet.get_full_vtxo(vtxo_id.parse().context("invalid VTXO ID")?).await?;

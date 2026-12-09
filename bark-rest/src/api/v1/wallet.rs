@@ -575,9 +575,8 @@ pub async fn vtxos(
 		wallet.vtxos().await.context("Failed to get VTXOs")?
 	};
 
-	let vtxo_infos = wallet_vtxos.iter()
-		.map(bark_json::primitives::WalletVtxoInfo::from)
-		.collect();
+	let vtxo_infos = bark_json::primitives::WalletVtxoInfo::for_wallet_vtxos(&wallet, &wallet_vtxos).await
+		.context("reading cosigner verification")?;
 
 	Ok(axum::Json(vtxo_infos))
 }
@@ -609,7 +608,10 @@ pub async fn get_vtxo(
 	let wallet_vtxo = wallet.get_vtxo_by_id(vtxo_id).await
 		.not_found([vtxo_id], "VTXO not found")?;
 
-	Ok(axum::Json((&wallet_vtxo).into()))
+	let mut info = bark_json::primitives::WalletVtxoInfo::from(&wallet_vtxo);
+	info.refresh_cosigners = wallet.refresh_cosigner_verdicts(&[vtxo_id]).await
+		.context("reading cosigner verification")?.remove(&vtxo_id).map(Into::into);
+	Ok(axum::Json(info))
 }
 
 #[utoipa::path(
@@ -1344,11 +1346,15 @@ pub async fn import_vtxo(
 		},
 	};
 
+	let verdicts = wallet.refresh_cosigner_verdicts(&ids).await
+		.context("reading cosigner verification")?;
 	let mut imported = Vec::with_capacity(ids.len());
 	for id in ids {
 		let wallet_vtxo = wallet.get_vtxo_by_id(id).await
 			.context("Failed to get imported VTXO")?;
-		imported.push((&wallet_vtxo).into());
+		let mut info = bark_json::primitives::WalletVtxoInfo::from(&wallet_vtxo);
+		info.refresh_cosigners = verdicts.get(&id).cloned().map(Into::into);
+		imported.push(info);
 	}
 
 	Ok(axum::Json(imported))

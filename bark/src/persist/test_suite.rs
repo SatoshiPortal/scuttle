@@ -32,6 +32,7 @@ use crate::persist::models::{SerdeRoundState, StoredBoard, StoredExit, StoredRou
 use crate::lock_manager::LockManager;
 use crate::lock_manager::memory::MemoryLockManager;
 use crate::round::{RoundFlowState, RoundParticipation, RoundState};
+use crate::round::refresh_proof::{Origin, Verification};
 use crate::vtxo::{ExpiryPayoutState, VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
 use crate::WalletProperties;
 
@@ -70,6 +71,7 @@ macro_rules! bark_persister_tests {
 			test_vtxo_keys_batch,
 
 			test_store_and_get_vtxo,
+			test_refresh_proof_requires_recorded_origin,
 			test_get_vtxos_by_state,
 			test_vtxo_state_transition_ok,
 			test_vtxo_state_transition_repeated,
@@ -184,6 +186,7 @@ fn test_time() -> jiff::Timestamp {
 
 fn empty_round_state() -> RoundState {
 	RoundState {
+		cosigner_retry_at: None,
 		done: false,
 		participation: RoundParticipation {
 			inputs: vec![],
@@ -396,6 +399,35 @@ pub async fn test_vtxo_keys_batch(db: &impl BarkPersister) {
 // ---------------------------------------------------------------------------
 // VTXO lifecycle
 // ---------------------------------------------------------------------------
+
+pub async fn test_refresh_proof_requires_recorded_origin(db: &impl BarkPersister) {
+	let delegated = &VTXO_VECTORS.round1_vtxo;
+	let board = VTXO_VECTORS.board_vtxo.id();
+	let origin = Origin {
+		id: delegated.id(),
+		anchor: delegated.chain_anchor(),
+		unlock_hash: bitcoin::hashes::sha256::Hash::from_byte_array([1; 32]),
+	};
+	let ids = [origin.id, board];
+	assert!(db.refresh_verifications(&ids).await.unwrap().is_empty());
+	db.remember_refresh_origin(&origin).await.unwrap();
+	let pending = db.refresh_verifications(&ids).await.unwrap();
+	assert_eq!(pending.get(&origin.id), Some(&Verification::Awaiting));
+	assert!(!pending.contains_key(&board));
+
+	let conflicting = Origin {
+		unlock_hash: bitcoin::hashes::sha256::Hash::from_byte_array([2; 32]),
+		..origin.clone()
+	};
+	db.remember_refresh_origin(&conflicting).await.unwrap();
+	db.record_refresh_verification(&conflicting, &Verification::Invalid, None).await.unwrap();
+	assert_eq!(db.refresh_verifications(&ids).await.unwrap(), pending);
+	db.record_refresh_verification(&origin, &Verification::Invalid, None).await.unwrap();
+	let verified = db.refresh_verifications(&ids).await.unwrap();
+	assert_eq!(verified.get(&origin.id), Some(&Verification::Invalid));
+	assert!(!verified.contains_key(&board));
+	assert_eq!(db.pending_refresh_origins().await.unwrap(), vec![origin]);
+}
 
 pub async fn test_store_and_get_vtxo(db: &impl BarkPersister) {
 	let vtxo = &VTXO_VECTORS.board_vtxo;

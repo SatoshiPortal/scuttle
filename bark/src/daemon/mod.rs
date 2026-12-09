@@ -514,10 +514,13 @@ impl DaemonProcess {
 					warn!("An error occured while syncing pending rounds: {e:#}");
 				}
 
-				// Runs last so the wallet state it scans is up to date.
+				// Scan after settlement so the wallet state is up to date.
 				if let Err(e) = wallet.sync_force_exited_vtxos().await {
 					warn!("An error occured while scanning for force-exited VTXOs: {e:#}");
 				}
+
+				wallet.schedule_refresh_cosigner_sync();
+
 			} else {
 				info!("Wallet has been dropped. Shutting down sync processes...");
 				break;

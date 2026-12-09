@@ -92,7 +92,7 @@ use m0042_vtxo_registered::Migration0042;
 use m0043_index_vtxo_state::Migration0043;
 use m0044_board::Migration0044;
 
-use super::expiry_payout;
+use super::{expiry_payout, refresh_proof};
 
 pub struct MigrationContext {}
 
@@ -154,6 +154,7 @@ impl MigrationContext {
 		self.try_migration(conn, &Migration0042{})?;
 		self.try_migration(conn, &Migration0043{})?;
 		self.try_migration(conn, &Migration0044{})?;
+		refresh_proof::create_table(conn)?;
 		expiry_payout::create_tables(conn)?;
 
 		Ok(())
@@ -310,6 +311,7 @@ mod test {
 		// Perform the migrations and confirm it took effect
 		migs.do_all_migrations(&mut conn).unwrap();
 		assert_current_version(&conn, 44).unwrap();
+		assert!(table_exists(&conn, "bark_refresh_proof").unwrap());
 
 		assert!(table_exists(&conn, "bark_vtxo").unwrap());
 		assert!(table_exists(&conn, "bark_vtxo_state").unwrap());

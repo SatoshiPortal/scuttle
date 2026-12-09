@@ -718,10 +718,12 @@ dependencies = [
  "pin-project",
  "postgres-types",
  "refinery",
+ "reqwest 0.12.28",
  "rmp-serde",
  "serde",
  "serde_json",
  "smallvec",
+ "snot-protocol",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
@@ -5174,6 +5176,17 @@ name = "smawk"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
+
+[[package]]
+name = "snot-protocol"
+version = "0.1.0"
+source = "git+https://github.com/SatoshiPortal/cosignerd.git?rev=8d50acbf7e16bd182d82f453dc00e35915aef12e#8d50acbf7e16bd182d82f453dc00e35915aef12e"
+dependencies = [
+ "bitcoin",
+ "secp256k1 0.33.0",
+ "serde",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "socket2"

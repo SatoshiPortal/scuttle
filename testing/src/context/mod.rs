@@ -429,6 +429,7 @@ impl TestContext {
 			// this one can be long cuz in most tests all users are ready and we don't wait
 			round_sign_time: Duration::from_millis(5000),
 			nb_round_nonces: 8,
+			refresh_cosigners: None,
 			max_round_participation_outputs: 4,
 			round_forfeit_nonces_timeout: Duration::from_secs(30),
 			round_withheld_signatures_ban: BlockDelta::new(9),
@@ -706,6 +707,7 @@ impl TestContext {
 				sync_interval_secs: 3,
 				manual_sync: false,
 			},
+			refresh_cosigners: None,
 		}
 	}
 

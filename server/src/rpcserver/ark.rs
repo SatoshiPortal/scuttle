@@ -961,9 +961,12 @@ impl rpc::server::ArkService for Server {
 		if let Some(mailbox_id) = unblinded_mailbox_id {
 			self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
 		}
-		// its status could never be queried, so the wallet couldn't progress it
-		if (self.config.round_status_attestation_required || self.config.expiry_payouts)
-			&& unblinded_mailbox_id.is_none() {
+		// its status or refresh proof could never be queried, so the wallet couldn't progress it
+		if (self.config.round_status_attestation_required
+			|| self.config.expiry_payouts
+			|| self.refresh_cosigners.is_some())
+			&& unblinded_mailbox_id.is_none()
+		{
 			macros::badarg!("delegated round participations need an unblinded mailbox id");
 		}
 
@@ -997,7 +1000,7 @@ impl rpc::server::ArkService for Server {
 
 		let unlock_hash = UnlockHash::from_bytes(&req.unlock_hash)?;
 		let required = self.config.round_status_attestation_required;
-		let attestation = (required && !req.attestation.is_empty())
+		let attestation = ((required || req.refresh_proof_vtxo_id.is_some()) && !req.attestation.is_empty())
 			.then(|| RoundParticipationStatusAttestation::from_bytes(&req.attestation))
 			.transpose()?;
 		let part = self.db.read(async |t| t.get_round_participation_by_unlock_hash(unlock_hash).await).await.to_status()?
@@ -1013,14 +1016,24 @@ impl rpc::server::ArkService for Server {
 			self.check_participation_not_cancelled(unlock_hash).await?;
 		}
 		let part = part.not_found([unlock_hash], "round participation not found")?;
-		// A payout cancellation can race this read. Require the forfeit marker
-		// and nonempty input set before reporting release.
+		let proof_for = req.refresh_proof_vtxo_id.map(VtxoId::from_bytes).transpose()
+			.map_err(|_| tonic::Status::invalid_argument("invalid proof VTXO id"))?;
+		// A payout cancellation can race this read. Both response forms need
+		// the same forfeit marker and nonempty input set before reporting release.
 		let status = match part.round_id {
 			None => protos::RoundParticipationStatus::RoundPartPending,
 			Some(_) if (!self.config.expiry_payouts || (part.forfeited_at.is_some() && !part.inputs.is_empty()))
 				&& part.inputs.iter().all(|i| i.is_forfeited()) => protos::RoundParticipationStatus::RoundPartReleased,
 			Some(_) => protos::RoundParticipationStatus::RoundPartIssued,
 		};
+		if let Some(id) = proof_for {
+			let proof = if let (Some(round), Some(attestation)) = (part.round_id, attestation) {
+				self.db.read(async |t| t.refresh_proof_v1(round, id, unlock_hash, attestation).await).await.to_status()?
+			} else { None };
+			return Ok(tonic::Response::new(protos::RoundParticipationStatusResponse {
+				status: status.into(), refresh_proof_v1: proof, ..Default::default()
+			}));
+		}
 
 		let input_vtxo_ids = part.inputs.iter().map(|i| i.vtxo_id.to_bytes().to_vec()).collect();
 		let scheduled_height = part.scheduled_height.map(|h| h.to_u32());
@@ -1050,14 +1063,14 @@ impl rpc::server::ArkService for Server {
 					status: protos::RoundParticipationStatus::RoundPartReleased.into(),
 					unlock_preimage: Some(part.unlock_preimage.leak_ref().to_vec()),
 					input_vtxo_ids, round_funding_tx, output_vtxos,
-					scheduled_height,
+					scheduled_height, refresh_proof_v1: None, cosigner_retry_at: None,
 				}
 			} else {
 				protos::RoundParticipationStatusResponse {
 					status: protos::RoundParticipationStatus::RoundPartIssued.into(),
 					unlock_preimage: None,
 					input_vtxo_ids, round_funding_tx, output_vtxos,
-					scheduled_height,
+					scheduled_height, refresh_proof_v1: None, cosigner_retry_at: None,
 				}
 			}
 		} else {
@@ -1067,7 +1080,10 @@ impl rpc::server::ArkService for Server {
 				round_funding_tx: None,
 				unlock_preimage: None,
 				output_vtxos: vec![],
-				scheduled_height,
+				scheduled_height, refresh_proof_v1: None,
+				cosigner_retry_at: self.refresh_retry_at.read()
+					.filter(|_| part.scheduled_height.is_none_or(|h| h <= self.sync_manager.chain_tip().height))
+					.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
 			}
 		};
 

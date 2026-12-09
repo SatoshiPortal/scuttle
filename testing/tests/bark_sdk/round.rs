@@ -247,6 +247,7 @@ async fn delegated_states_holding(wallet: &bark::Wallet, ids: &[VtxoId]) -> Vec<
 async fn participation_status(srv: &Captaind, unlock_hash: Vec<u8>) -> i32 {
 	srv.get_public_rpc().await
 		.round_participation_status(protos::RoundParticipationStatusRequest {
+			refresh_proof_vtxo_id: None,
 			unlock_hash, attestation: vec![],
 		})
 		.await.expect("status request failed").into_inner().status

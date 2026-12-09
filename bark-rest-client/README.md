@@ -296,6 +296,7 @@ Class | Method | HTTP request | Description
  - [PresignedExitStatusOneOf2](docs/PresignedExitStatusOneOf2.md)
  - [PresignedExits](docs/PresignedExits.md)
  - [PresignedWave](docs/PresignedWave.md)
+ - [RefreshCosignerVerdict](docs/RefreshCosignerVerdict.md)
  - [RefreshFees](docs/RefreshFees.md)
  - [RefreshRequest](docs/RefreshRequest.md)
  - [RemainingExitTransactions](docs/RemainingExitTransactions.md)

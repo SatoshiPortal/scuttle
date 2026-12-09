@@ -972,6 +972,9 @@ struct WalletInner {
 	/// another waits for that stop to finish.
 	stop_wait: tokio::sync::Mutex<()>,
 
+	/// Coalesce concurrent proof syncs and track the next poll of unavailable evidence.
+	refresh_proof_retries: tokio::sync::Mutex<HashMap<VtxoId, bark_runtime::Instant>>,
+
 	/// The last chain tip at which we scanned spendable VTXOs for on-chain (force) exits.
 	/// The scan is skipped while the tip is unchanged, since a VTXO's on-chain status can
 	/// only change across blocks.
@@ -1403,6 +1406,21 @@ impl Wallet {
 			},
 		};
 
+		if let Some(policy) = &config.refresh_cosigners {
+			for k in server_pubkey.into_iter()
+				.chain(mailbox_pubkey)
+				.chain([
+					seed.to_mailbox_keypair().public_key(),
+					seed.to_recovery_mailbox_keypair().public_key(),
+				])
+			{
+				ensure!(
+					!policy.identities().contains(&k.x_only_public_key().0),
+					"server and mailbox keys cannot count as refresh cosigners",
+				);
+			}
+		}
+
 		let properties = WalletProperties {
 			network,
 			fingerprint: wallet_fingerprint,
@@ -1478,6 +1496,18 @@ impl Wallet {
 				set options.create_if_not_exists to true");
 		};
 
+		if let Some(policy) = &config.refresh_cosigners {
+			let local = [seed.to_mailbox_keypair().public_key(), seed.to_recovery_mailbox_keypair().public_key()];
+			for k in local.into_iter().chain(properties.server_pubkey).chain(properties.server_mailbox_pubkey) {
+				ensure!(!policy.identities().contains(&k.x_only_public_key().0), "server, mailbox and wallet keys cannot count as refresh cosigners");
+			}
+			for identity in policy.identities() {
+				for parity in [bitcoin::secp256k1::Parity::Even, bitcoin::secp256k1::Parity::Odd] {
+					ensure!(db.get_public_key_idx(&identity.public_key(parity)).await?.is_none(),
+						"a wallet key cannot count as a refresh cosigner");
+				}
+			}
+		}
 		if properties.fingerprint != fingerprint {
 			bail!("incorrect mnemonic")
 		}
@@ -1534,6 +1564,7 @@ impl Wallet {
 			#[cfg(feature = "nwc")]
 			nwc: parking_lot::Mutex::new(None),
 			last_force_exit_scan_tip: tokio::sync::Mutex::new(None),
+			refresh_proof_retries: Default::default(),
 			round_secret_nonces: RoundSecretNonces::new(),
 			finished_recovery: parking_lot::Mutex::new(None),
 			refresh: RefreshManager::new(),
@@ -1625,6 +1656,7 @@ impl Wallet {
 			stop_wait: tokio::sync::Mutex::new(()),
 			finished_recovery: parking_lot::Mutex::new(None),
 			last_force_exit_scan_tip: tokio::sync::Mutex::new(None),
+			refresh_proof_retries: Default::default(),
 			round_secret_nonces: RoundSecretNonces::new(),
 			#[cfg(feature = "nwc")]
 			nwc: parking_lot::Mutex::new(None),
@@ -1705,9 +1737,20 @@ impl Wallet {
 			self.inner.config.vtxo_exit_margin,
 			self.inner.config.vtxo_refresh_expiry_threshold,
 		)?;
+		self.check_refresh_cosigners(&ark_info)?;
 		self.check_and_store_server_keys(&ark_info).await?;
 
 		Ok((conn, ark_info))
+	}
+
+	fn check_refresh_cosigners(&self, ark_info: &ArkInfo) -> anyhow::Result<()> {
+		if let Some(policy) = &self.config().refresh_cosigners {
+			for k in [ark_info.server_pubkey, ark_info.mailbox_pubkey] {
+				ensure!(!policy.identities().contains(&k.x_only_public_key().0),
+					"server and mailbox keys cannot count as refresh cosigners");
+			}
+		}
+		Ok(())
 	}
 
 	/// The cell holding the current connection to the Ark server.
@@ -1747,6 +1790,7 @@ impl Wallet {
 			self.inner.config.vtxo_exit_margin,
 			self.inner.config.vtxo_refresh_expiry_threshold,
 		)?;
+		self.check_refresh_cosigners(&ark_info)?;
 		self.check_and_store_server_keys(&ark_info).await?;
 
 		Ok(())
@@ -2317,6 +2361,7 @@ impl Wallet {
 						if let Err(e) = self.sync_pending_rounds().await {
 							warn!("Error while trying to progress rounds awaiting confirmations: {:#}", e);
 						}
+						self.schedule_refresh_cosigner_sync();
 					},
 					async {
 						if let Err(e) = self.sync_pending_boards().await {

@@ -221,6 +221,20 @@ impl PersistedWallet {
 		Ok(())
 	}
 
+	/// A crash after the signed round commits leaves its recovery flag set.
+	/// Clear that flag atomically with the funding wallet's changes.
+	pub async fn persist_round_funding(&mut self, txid: bitcoin::Txid) -> anyhow::Result<()> {
+		self.db.write(async |t| {
+			if let Some(change) = self.wallet.staged() {
+				t.store_changeset(self.kind, change).await?;
+			}
+			t.finish_funding_wallet_update(txid).await
+		}).await?;
+		self.wallet.take_staged();
+		telemetry::set_wallet_balance(self.kind, self.balance());
+		Ok(())
+	}
+
 	pub fn status(&mut self) -> server_rpc::WalletStatus {
 		// NB we decide not to persist the address reveal to make this call
 		// infallible even without database.
@@ -345,6 +359,24 @@ impl PersistedWallet {
 	/// Get the wallet kind.
 	pub fn kind(&self) -> WalletKind {
 		self.kind
+	}
+
+	/// Replay any committed round funding transactions left unpersisted in BDK
+	/// after a crash before selecting coins, and re-broadcast them so any child
+	/// spending their change is valid in the mempool.
+	pub async fn replay_pending_round_fundings(&mut self) -> anyhow::Result<()> {
+		ensure!(self.kind == WalletKind::Rounds,
+			"replay_pending_round_fundings called on {:?} wallet", self.kind,
+		);
+		for tx in self.db.read(async |t| t.pending_funding_wallet_updates().await).await? {
+			let txid = tx.compute_txid();
+			self.commit_tx(&tx);
+			self.persist_round_funding(txid).await.context("restoring round funding transaction")?;
+			if let Err(e) = bcd::broadcast_tx(&self.bitcoind, &tx).await {
+				warn!("Failed to re-broadcast recovered round funding tx {}: {:#}", txid, e);
+			}
+		}
+		Ok(())
 	}
 
 	/// Compute the wallet balance using our recursive trust model.

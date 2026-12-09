@@ -1,14 +1,15 @@
 
 mod model;
+mod refresh;
 pub use model::*;
 
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use anyhow::Context;
 use bitcoin::hashes::Hash;
-use bitcoin::secp256k1::PublicKey;
+use bitcoin::secp256k1::{PublicKey, XOnlyPublicKey};
 use bitcoin::{Transaction, Txid};
 use bitcoin::consensus::serialize;
 use tokio_postgres::types::Type;
@@ -16,8 +17,10 @@ use tracing::{debug, info, trace};
 
 use ark::{ServerVtxo, VtxoId};
 use ark::encode::ProtocolEncoding;
+use ark::mailbox::MailboxIdentifier;
 use ark::rounds::{RoundId, RoundSeq};
 use ark::tree::signed::{CachedSignedVtxoTree, UnlockHash, UnlockPreimage};
+use ark::vtxo::refresh::RefreshProofV1;
 use bitcoin_ext::BlockHeight;
 
 use crate::database::{query, tree, Tx};
@@ -25,39 +28,77 @@ use crate::round::InteractiveParticipation;
 
 
 impl<'t> Tx<'t> {
-	#[tracing::instrument(skip(self, unsigned_funding_tx, input_vtxos, signed_tree, interactive_participations, owner_bindings))]
+	#[tracing::instrument(skip(self, signed_funding_tx, input_vtxos, signed_tree, interactive_participations, refresh_proof, output_mailboxes, owner_bindings))]
 	pub async fn finish_round(
 		&self,
 		round_seq: RoundSeq,
-		unsigned_funding_tx: &Transaction,
+		signed_funding_tx: &Transaction,
+		mut refresh_proof: Option<RefreshProofV1>,
 		input_vtxos: impl IntoIterator<Item = VtxoId>,
 		signed_tree: &CachedSignedVtxoTree,
+		output_mailboxes: &[Option<MailboxIdentifier>],
 		interactive_participations: &HashMap<UnlockHash, InteractiveParticipation>,
 		owner_bindings: &[(VtxoId, PublicKey)],
 	) -> anyhow::Result<()> {
 		let input_vtxos = input_vtxos.into_iter().collect::<Vec<_>>();
 		self.guard_round_finish(&input_vtxos, signed_tree).await?;
-		let funding_txid = unsigned_funding_tx.compute_txid();
+		let funding_txid = signed_funding_tx.compute_txid();
 		info!("Storing finished round with funding txid {}", funding_txid);
+
+		// A receipt is shared by all leaves below its internal node. Store one
+		// vector in signer order per output key, so wallet reads use an index.
+		let mut receipts = BTreeMap::<XOnlyPublicKey, Vec<u8>>::new();
+		if let Some(proof) = &mut refresh_proof {
+			for signer in &mut proof.signers {
+				for (key, sig) in std::mem::take(&mut signer.output_receipts) {
+					receipts.entry(key).or_default().extend_from_slice(sig.as_ref());
+				}
+			}
+			ensure!(receipts.values().all(|s| s.len() == proof.signers.len() * 64), "incomplete refresh receipts");
+		}
+		let header = refresh_proof.as_ref().map(serde_json::to_vec).transpose()?;
 
 		// First, store the round itself.
 		let stmt = self.prepare_typed(
-			"INSERT INTO round (seq, funding_txid, funding_tx, signed_tree, expiry, created_at)
-			VALUES ($1, $2, $3, $4, $5, NOW())
+			"INSERT INTO round (seq, funding_txid, funding_tx, signed_tree, expiry, refresh_proof_v1, funding_wallet_pending, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, TRUE, NOW())
 			RETURNING id;",
-			&[Type::INT8, Type::TEXT, Type::BYTEA, Type::BYTEA, Type::INT4],
+			&[Type::INT8, Type::TEXT, Type::BYTEA, Type::BYTEA, Type::INT4, Type::BYTEA],
 		).await?;
 		let row = self.query_one(
 			&stmt,
 			&[
 				&(round_seq.inner() as i64),
 				&funding_txid.to_string(),
-				&serialize(&unsigned_funding_tx),
+				&serialize(signed_funding_tx),
 				&signed_tree.spec.serialize(),
-				&(signed_tree.spec.spec.expiry_height.to_u32() as i32)
+				&(signed_tree.spec.spec.expiry_height.to_u32() as i32),
+				&header,
 			]
 		).await?;
 		let round_id = row.get::<_, i64>("id");
+
+		if !receipts.is_empty() {
+			let (keys, signatures): (Vec<_>, Vec<_>) = receipts.into_iter()
+				.map(|(k, sigs)| (k.serialize().to_vec(), sigs)).unzip();
+			self.execute("INSERT INTO round_refresh_receipt (round_id, output_key, signatures)
+				SELECT $1, k, s FROM UNNEST($2::BYTEA[], $3::BYTEA[]) AS receipt(k, s)",
+				&[&round_id, &keys, &signatures]).await?;
+		}
+
+		if refresh_proof.is_some() {
+			ensure!(output_mailboxes.len() == signed_tree.nb_leaves(), "missing round output mailbox mapping");
+			let leaves = signed_tree.spec.spec.iter_vtxos().zip(signed_tree.unsigned_leaf_txs()).zip(output_mailboxes);
+			let (ids, mailboxes): (Vec<_>, Vec<_>) = leaves.filter_map(|((leaf, tx), mailbox)| {
+				let mailbox = (*mailbox)?;
+				if leaf.cosign_pubkey.is_some() { return None; }
+				let id = VtxoId::from(bitcoin::OutPoint::new(tx.compute_txid(), 0));
+				Some((id.to_bytes().to_vec(), mailbox.serialize()))
+			}).unzip();
+			self.execute("INSERT INTO round_refresh_leaf (round_id, vtxo_id, mailbox_id)
+				SELECT $1, v, m FROM UNNEST($2::BYTEA[], $3::BYTEA[]) AS leaf(v, m)",
+				&[&round_id, &ids, &mailboxes]).await?;
+		}
 
 		// Store round participations for the interactive participants in a
 		// deterministic order, clearing any stale pending delegated
@@ -91,9 +132,9 @@ impl<'t> Tx<'t> {
 		query::set_round_id_for_participations(&self, hark_unlock_hashes, funding_txid).await?;
 
 		// Insert new vtxos and virtual transactions.
-		// The funding tx is not yet signed at this point.
+		// Store the signed anchor together with every transaction that depends on it.
 		let update = tree::VtxoTreeUpdate::new()
-			.upsert_unsigned_funding_tx(funding_txid)
+			.upsert_funding_tx(signed_funding_tx)
 			.upsert_signed_tx(signed_tree.internal_node_txs().iter().cloned())
 			.upsert_unsigned_tx(signed_tree.unsigned_leaf_txs().iter().map(Transaction::compute_txid))
 			.insert_oor_spent_vtxos(signed_tree.internal_vtxos())
@@ -105,21 +146,6 @@ impl<'t> Tx<'t> {
 		// register the funding output vtxos directly into the frontier
 		self.add_funding_vtxos_to_frontier(funding_txid, None).await?;
 
-		Ok(())
-	}
-
-	/// Update the funding tx of a round to its signed version.
-	///
-	/// Enforces that the txid of `signed_tx` matches the stored `funding_txid`,
-	/// so the identity of the round cannot change.
-	pub async fn update_round_funding_tx(&self, signed_tx: &Transaction) -> anyhow::Result<()> {
-		let txid = signed_tx.compute_txid();
-		let stmt = self.prepare_typed(
-			"UPDATE round SET funding_tx = $1 WHERE funding_txid = $2 RETURNING id;",
-			&[Type::BYTEA, Type::TEXT],
-		).await?;
-		self.query_one(&stmt, &[&serialize(signed_tx), &txid.to_string()]).await
-			.with_context(|| format!("no round found with funding_txid {}", txid))?;
 		Ok(())
 	}
 

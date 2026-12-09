@@ -281,9 +281,9 @@ pub enum VtxoLockHolder {
 impl From<&bark::vtxo::VtxoLockHolder> for VtxoLockHolder {
 	fn from(h: &bark::vtxo::VtxoLockHolder) -> Self {
 		match h {
+			bark::vtxo::VtxoLockHolder::RoundPayoutCheck => Self::RoundPayoutCheck,
 			bark::vtxo::VtxoLockHolder::Action { id } => Self::Action { id: id.clone() },
 			bark::vtxo::VtxoLockHolder::Movement { id } => Self::Movement { id: id.0 },
-			bark::vtxo::VtxoLockHolder::RoundPayoutCheck => Self::RoundPayoutCheck,
 		}
 	}
 }
@@ -291,11 +291,11 @@ impl From<&bark::vtxo::VtxoLockHolder> for VtxoLockHolder {
 impl From<VtxoLockHolder> for bark::vtxo::VtxoLockHolder {
 	fn from(h: VtxoLockHolder) -> Self {
 		match h {
+			VtxoLockHolder::RoundPayoutCheck => Self::RoundPayoutCheck,
 			VtxoLockHolder::Action { id } => Self::Action { id },
 			VtxoLockHolder::Movement { id } => Self::Movement {
 				id: bark::movement::MovementId::new(id),
 			},
-			VtxoLockHolder::RoundPayoutCheck => Self::RoundPayoutCheck,
 		}
 	}
 }
@@ -338,6 +338,54 @@ impl From<&bark::vtxo::VtxoState> for VtxoState {
 	}
 }
 
+/// Local verification of the external cosigners on a directly refreshed VTXO.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "wasm-web", derive(tsify::Tsify))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum RefreshCosignerStatus {
+	PolicyOff,
+	AwaitingProof,
+	InvalidProof,
+	ThresholdUnmet,
+	ThresholdMet,
+}
+
+impl From<bark::round::refresh_proof::Status> for RefreshCosignerStatus {
+	fn from(status: bark::round::refresh_proof::Status) -> Self {
+		use bark::round::refresh_proof::Status;
+		match status {
+			Status::PolicyOff => Self::PolicyOff,
+			Status::AwaitingProof => Self::AwaitingProof,
+			Status::InvalidProof => Self::InvalidProof,
+			Status::ThresholdUnmet => Self::ThresholdUnmet,
+			Status::ThresholdMet => Self::ThresholdMet,
+		}
+	}
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "wasm-web", derive(tsify::Tsify), serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct RefreshCosignerVerdict {
+	pub status: RefreshCosignerStatus,
+	/// Verified external cosigner identities.
+	pub verified_identities: Vec<String>,
+	pub trusted_count: u16,
+	pub required_count: u16,
+	/// Advisory result for this VTXO. Absent when no wallet policy is configured.
+	#[cfg_attr(feature = "wasm-web", tsify(optional))]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	pub safe: Option<bool>,
+}
+
+impl From<bark::round::refresh_proof::Verdict> for RefreshCosignerVerdict {
+	fn from(v: bark::round::refresh_proof::Verdict) -> Self {
+		Self { safe: v.safe(), status: v.status.into(), verified_identities: v.verified_identities.iter().map(ToString::to_string).collect(),
+			trusted_count: v.trusted_count, required_count: v.required_count }
+	}
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(
 	feature = "wasm-web",
@@ -362,12 +410,17 @@ pub struct Vtxo {
 	/// registered. Only ever moves from `false` to `true`; the sync-time
 	/// catch-up re-uploads the ones still `false`.
 	pub registered: bool,
+	#[serde(default)]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	#[cfg_attr(feature = "wasm-web", tsify(optional))]
+	pub refresh_cosigners: Option<RefreshCosignerVerdict>,
 }
 
 impl From<BarkWalletVtxo> for Vtxo {
 	fn from(v: BarkWalletVtxo) -> Self {
 		Self {
 			id: v.vtxo.id().to_string(),
+			refresh_cosigners: None,
 			amount_sats: v.vtxo.amount().to_sat(),
 			expiry_height: v.vtxo.expiry_height().to_u32(),
 			kind: format!("{:?}", v.vtxo.policy_type()),
@@ -2123,12 +2176,18 @@ pub struct RoundState {
 	/// server to schedule one. Only set while `state` is `DelegatedPending`.
 	#[cfg_attr(feature = "wasm-web", tsify(optional))]
 	pub scheduled_height: Option<u32>,
+	/// Expected next attempt after a cosigner quorum deferral (Unix seconds).
+	#[serde(default)]
+	#[cfg_attr(feature = "wasm-web", tsify(optional))]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	pub cosigner_retry_at: Option<u64>,
 }
 
 impl From<StoredRoundState<Unlocked>> for RoundState {
 	fn from(rs: StoredRoundState<Unlocked>) -> Self {
 		Self {
 			id: rs.id().0,
+			cosigner_retry_at: rs.state().cosigner_retry_at(),
 			ongoing: rs.state().ongoing_participation(),
 			state: rs.state().flow_kind().into(),
 			scheduled_height: rs.state().scheduled_height().map(|h| h.to_u32()),

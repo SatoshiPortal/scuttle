@@ -1646,7 +1646,9 @@ CREATE TABLE public.round (
     signed_tree bytea NOT NULL,
     expiry integer NOT NULL,
     swept_at timestamp with time zone,
-    created_at timestamp with time zone NOT NULL
+    created_at timestamp with time zone NOT NULL,
+    refresh_proof_v1 bytea,
+    funding_wallet_pending boolean DEFAULT false NOT NULL
 );
 
 
@@ -1725,6 +1727,32 @@ CREATE SEQUENCE public.round_participation_id_seq
 --
 
 ALTER SEQUENCE public.round_participation_id_seq OWNED BY public.round_participation.id;
+
+
+--
+-- Name: round_refresh_leaf; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.round_refresh_leaf (
+    round_id bigint NOT NULL,
+    vtxo_id bytea NOT NULL,
+    mailbox_id bytea NOT NULL,
+    CONSTRAINT round_refresh_leaf_mailbox_id_check CHECK ((octet_length(mailbox_id) = 33)),
+    CONSTRAINT round_refresh_leaf_vtxo_id_check CHECK ((octet_length(vtxo_id) = 36))
+);
+
+
+--
+-- Name: round_refresh_receipt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.round_refresh_receipt (
+    round_id bigint NOT NULL,
+    output_key bytea NOT NULL,
+    signatures bytea NOT NULL,
+    CONSTRAINT round_refresh_receipt_output_key_check CHECK ((octet_length(output_key) = 32)),
+    CONSTRAINT round_refresh_receipt_signatures_check CHECK (((octet_length(signatures) % 64) = 0))
+);
 
 
 --
@@ -2929,6 +2957,22 @@ ALTER TABLE ONLY public.round
 
 
 --
+-- Name: round_refresh_leaf round_refresh_leaf_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.round_refresh_leaf
+    ADD CONSTRAINT round_refresh_leaf_pkey PRIMARY KEY (round_id, vtxo_id);
+
+
+--
+-- Name: round_refresh_receipt round_refresh_receipt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.round_refresh_receipt
+    ADD CONSTRAINT round_refresh_receipt_pkey PRIMARY KEY (round_id, output_key);
+
+
+--
 -- Name: server_mode server_mode_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3273,6 +3317,13 @@ CREATE INDEX round_expiry_ix ON public.round USING btree (expiry, ((swept_at IS 
 --
 
 CREATE UNIQUE INDEX round_funding_tx_id_uix ON public.round USING btree (funding_txid) INCLUDE (swept_at);
+
+
+--
+-- Name: round_funding_wallet_pending; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX round_funding_wallet_pending ON public.round USING btree (id) WHERE funding_wallet_pending;
 
 
 --
@@ -3727,6 +3778,22 @@ ALTER TABLE ONLY public.round_part_input
 
 ALTER TABLE ONLY public.round_part_output
     ADD CONSTRAINT round_part_output_participation_id_fkey FOREIGN KEY (participation_id) REFERENCES public.round_participation(id);
+
+
+--
+-- Name: round_refresh_leaf round_refresh_leaf_round_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.round_refresh_leaf
+    ADD CONSTRAINT round_refresh_leaf_round_id_fkey FOREIGN KEY (round_id) REFERENCES public.round(id) ON DELETE CASCADE;
+
+
+--
+-- Name: round_refresh_receipt round_refresh_receipt_round_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.round_refresh_receipt
+    ADD CONSTRAINT round_refresh_receipt_round_id_fkey FOREIGN KEY (round_id) REFERENCES public.round(id) ON DELETE CASCADE;
 
 
 --

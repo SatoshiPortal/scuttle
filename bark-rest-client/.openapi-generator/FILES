@@ -192,6 +192,7 @@ docs/PresignedExitStatusOneOf1.md
 docs/PresignedExitStatusOneOf2.md
 docs/PresignedExits.md
 docs/PresignedWave.md
+docs/RefreshCosignerVerdict.md
 docs/RefreshFees.md
 docs/RefreshRequest.md
 docs/RemainingExitTransactions.md
@@ -432,6 +433,7 @@ src/models/presigned_exit_status_one_of_1.rs
 src/models/presigned_exit_status_one_of_2.rs
 src/models/presigned_exits.rs
 src/models/presigned_wave.rs
+src/models/refresh_cosigner_verdict.rs
 src/models/refresh_fees.rs
 src/models/refresh_request.rs
 src/models/remaining_exit_transactions.rs

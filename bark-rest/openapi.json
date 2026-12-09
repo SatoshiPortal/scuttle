@@ -7900,6 +7900,15 @@
           "funding_txid"
         ],
         "properties": {
+          "cosigner_retry_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the captain expects to retry after failing to reach the cosigner threshold (Unix seconds).",
+            "minimum": 0
+          },
           "funding_tx_hex": {
             "type": [
               "string",
@@ -8149,6 +8158,46 @@
               "$ref": "#/components/schemas/PresignedExitPackage"
             },
             "description": "Packages funded independently of each other, broadcast together."
+          }
+        }
+      },
+      "RefreshCosignerVerdict": {
+        "type": "object",
+        "description": "Local wallet policy result for delegated refresh cosignatures.",
+        "required": [
+          "status",
+          "verified_identities",
+          "trusted_count",
+          "required_count"
+        ],
+        "properties": {
+          "required_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "safe": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Advisory result for this VTXO. Absent when no wallet policy is configured."
+          },
+          "status": {
+            "type": "string",
+            "description": "policy_off, awaiting_proof, invalid_proof, threshold_unmet, or threshold_met."
+          },
+          "trusted_count": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "verified_identities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Verified external cosigner identities."
           }
         }
       },
@@ -9005,6 +9054,17 @@
                   {
                     "$ref": "#/components/schemas/ExpiryPayoutStateInfo",
                     "description": "The state of the expiry payout of this VTXO, if the Ark server\ndecided one."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "refresh_cosigners": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RefreshCosignerVerdict",
+                    "description": "The locally evaluated cosigner policy, when queried through the wallet."
                   },
                   {
                     "type": "null"

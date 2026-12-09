@@ -136,6 +136,22 @@ round_sign_time = "2s"
 #   `radix ^ nb_round_nonces` (= 4 ^ 8 = 65 536)
 nb_round_nonces = 8
 
+# Optional refresh quorum. Identities are compressed secp256k1 keys pinned by the operator.
+# Supply one entry per external signer. With ten entries and minimum = 3, the captain
+# samples three ready sessions at registration close. Sessions are sized from the
+# queued and arriving outputs. A signer must have enough nonces, request-body
+# capacity, and remaining session lifetime for the admitted tree. To support
+# 65,536 delegated leaves, each selected signer must support 21,845 nonces
+# and a signing request of about 25 MiB for a three-signer threshold.
+# Check admission, signing and session deadlines on your own hardware.
+# refresh_cosigners.minimum = 2
+# refresh_cosigners.signers = [
+#   { identity = "<first compressed public key>", url = "https://a.example" },
+#   { identity = "<second compressed public key>", url = "https://b.example" },
+#   { identity = "<third compressed public key>", url = "https://c.example" },
+# ]
+
+
 # The maximum number of outputs of a single round participation
 #
 # It has to fit in a round, so at most `radix ^ nb_round_nonces`.

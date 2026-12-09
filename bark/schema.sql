@@ -239,6 +239,10 @@ CREATE TABLE bark_board (
 				exit_sig                BLOB NOT NULL,
 				cosign_attestation      BLOB NOT NULL
 			);
+CREATE TABLE bark_refresh_proof (
+			vtxo_id TEXT PRIMARY KEY, origin TEXT NOT NULL, verification TEXT, evidence BLOB
+		);
+CREATE INDEX bark_refresh_proof_pending ON bark_refresh_proof(vtxo_id) WHERE evidence IS NULL;
 CREATE TABLE expiry_payout_vtxo (
 		vtxo_id TEXT PRIMARY KEY,
 		status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'forfeited'))

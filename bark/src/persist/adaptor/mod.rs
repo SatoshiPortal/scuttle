@@ -47,6 +47,8 @@ pub use self::sort::{SortKey, SortKeyBuilder};
 pub mod indexed_db;
 
 use std::ops::RangeBounds;
+use std::collections::HashMap;
+use crate::round::refresh_proof::{Evidence, Origin, Verification};
 
 use anyhow::Context;
 use bitcoin::{Amount, Transaction, Txid};
@@ -118,6 +120,9 @@ pub mod partition {
 	pub const MOVEMENT_ACTION: u8 = 17;
 	/// Boards of the board service, keyed by [WalletActionId].
 	pub const BOARD: u8 = 18;
+	pub const REFRESH_PENDING: u8 = 19;
+	pub const REFRESH_VERIFICATION: u8 = 20;
+	pub const REFRESH_EVIDENCE: u8 = 21;
 
 	pub const LAST_IDS: u8 = u8::MAX;
 }
@@ -446,6 +451,47 @@ impl<S: StorageAdaptor> StorageAdaptorWrapper<S> {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
+	async fn remember_refresh_origin(&self, origin: &Origin) -> anyhow::Result<()> {
+		let mut db = self.inner.write().await;
+		let key = origin.id.as_ref();
+		if db.get(partition::REFRESH_VERIFICATION, key).await?.is_none()
+			&& db.get(partition::REFRESH_PENDING, key).await?.is_none() {
+			db.put(Record::from_data(partition::REFRESH_PENDING, key, None, origin)?).await?;
+		}
+		Ok(())
+	}
+
+	async fn pending_refresh_origins(&self) -> anyhow::Result<Vec<Origin>> {
+		self.inner.read().await.get_all(partition::REFRESH_PENDING).await?.iter().map(Record::to_data).collect()
+	}
+
+	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification,
+		evidence: Option<&Evidence>) -> anyhow::Result<()> {
+		let mut db = self.inner.write().await;
+		let key = origin.id.as_ref();
+		let Some(pending) = db.get(partition::REFRESH_PENDING, key).await? else { return Ok(()) };
+		if pending.to_data::<Origin>()? != *origin { return Ok(()); }
+		if let Some(e) = evidence {
+			db.put(Record::from_data(partition::REFRESH_EVIDENCE, key, None, e)?).await?;
+		}
+		db.put(Record::from_data(partition::REFRESH_VERIFICATION, key, None, verification)?).await?;
+		if evidence.is_some() { db.delete(partition::REFRESH_PENDING, key).await?; }
+		Ok(())
+	}
+
+	async fn refresh_verifications(&self, ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verification>> {
+		let db = self.inner.read().await;
+		let mut ret = HashMap::new();
+		for id in ids {
+			if let Some(r) = db.get(partition::REFRESH_VERIFICATION, id.as_ref()).await? {
+				ret.insert(*id, r.to_data()?);
+			} else if db.get(partition::REFRESH_PENDING, id.as_ref()).await?.is_some() {
+				ret.insert(*id, Verification::Awaiting);
+			}
+		}
+		Ok(ret)
+	}
+
 	async fn init_wallet(&self, properties: &WalletProperties) -> anyhow::Result<()> {
 		let record = Record::from_data(
 			partition::PROPERTIES,

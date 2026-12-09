@@ -699,6 +699,9 @@ message RoundParticipationStatusRequest {
 	bytes unlock_hash = 1;
 	// a RoundParticipationStatusAttestation signed with the participation's mailbox key
 	bytes attestation = 2;
+	// Request only status and the optional proof for one owned, directly delegated output.
+	// Other settlement fields are omitted in this mode.
+	optional bytes refresh_proof_vtxo_id = 1000;
 }
 
 enum RoundParticipationStatus {
@@ -731,6 +734,11 @@ message RoundParticipationStatusResponse {
 
 	// the block height the participation was scheduled for, if any
 	optional uint32 scheduled_height = 6;
+
+	// JSON-encoded ark::vtxo::refresh::RefreshProofV1 for the requested VTXO.
+	optional bytes refresh_proof_v1 = 1000;
+	// Earliest time (Unix seconds) the captain expects to retry a quorum deferral.
+	optional uint64 cosigner_retry_at = 1001;
 
 	// last index: 6
 }

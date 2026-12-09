@@ -485,39 +485,34 @@ impl Wallet {
 		Ok(self.inner.balance().await?.summary().into())
 	}
 
+	async fn vtxos_with_verdicts(&self, vtxos: Vec<bark::WalletVtxo>) -> Result<Vec<types::Vtxo>, Error> {
+		let ids = vtxos.iter().map(|v| v.id()).collect::<Vec<_>>();
+		let mut verdicts = self.inner.refresh_cosigner_verdicts(&ids).await?;
+		Ok(vtxos.into_iter().map(|v| {
+			let verdict = verdicts.remove(&v.id()).map(Into::into);
+			let mut ret = types::Vtxo::from(v);
+			ret.refresh_cosigners = verdict;
+			ret
+		}).collect())
+	}
+
 	pub async fn vtxos(&self) -> Result<Vec<types::Vtxo>, Error> {
-		Ok(self
-			.inner
-			.vtxos()
-			.await?
-			.into_iter()
-			.map(Into::into)
-			.collect())
+		self.vtxos_with_verdicts(self.inner.vtxos().await?).await
 	}
 
 	pub async fn get_vtxo_by_id(&self, vtxo_id: String) -> Result<types::Vtxo, Error> {
 		let id = vtxo_id.parse().context("invalid vtxo id")?;
-		Ok(self.inner.get_vtxo_by_id(id).await?.into())
+		let mut v = types::Vtxo::from(self.inner.get_vtxo_by_id(id).await?);
+		v.refresh_cosigners = self.inner.refresh_cosigner_verdicts(&[id]).await?.remove(&id).map(Into::into);
+		Ok(v)
 	}
 
 	pub async fn spendable_vtxos(&self) -> Result<Vec<types::Vtxo>, Error> {
-		Ok(self
-			.inner
-			.spendable_vtxos()
-			.await?
-			.into_iter()
-			.map(Into::into)
-			.collect())
+		self.vtxos_with_verdicts(self.inner.spendable_vtxos().await?).await
 	}
 
 	pub async fn all_vtxos(&self) -> Result<Vec<types::Vtxo>, Error> {
-		Ok(self
-			.inner
-			.all_vtxos()
-			.await?
-			.into_iter()
-			.map(Into::into)
-			.collect())
+		self.vtxos_with_verdicts(self.inner.all_vtxos().await?).await
 	}
 
 	pub async fn get_expiring_vtxos(
@@ -528,23 +523,11 @@ impl Wallet {
 		// count, so u16::MAX already covers every VTXO.
 		let threshold = bitcoin_ext::BlockDelta::try_from(threshold_blocks)
 			.unwrap_or(bitcoin_ext::BlockDelta::new(u16::MAX));
-		Ok(self
-			.inner
-			.get_expiring_vtxos(threshold)
-			.await?
-			.into_iter()
-			.map(Into::into)
-			.collect())
+		self.vtxos_with_verdicts(self.inner.get_expiring_vtxos(threshold).await?).await
 	}
 
 	pub async fn get_vtxos_to_refresh(&self) -> Result<Vec<types::Vtxo>, Error> {
-		Ok(self
-			.inner
-			.get_vtxos_to_refresh()
-			.await?
-			.into_iter()
-			.map(Into::into)
-			.collect())
+		self.vtxos_with_verdicts(self.inner.get_vtxos_to_refresh().await?).await
 	}
 
 	// ------------------------------------------------------------------------
@@ -1397,6 +1380,9 @@ impl Wallet {
 			lightning_receive_claim_retries: Some(cfg.lightning_receive_claim_retries),
 			user_agent: cfg.user_agent.clone(),
 			vtxo_key_gap_limit: Some(cfg.vtxo_key_gap_limit),
+			refresh_cosigners: cfg.refresh_cosigners.as_ref().map(|p| crate::config::RefreshCosigners {
+				minimum: p.minimum(), identities: p.identities().iter().map(ToString::to_string).collect(),
+			}),
 		}
 	}
 
@@ -1615,23 +1601,11 @@ impl Wallet {
 	}
 
 	pub async fn pending_round_input_vtxos(&self) -> Result<Vec<types::Vtxo>, Error> {
-		Ok(self
-			.inner
-			.pending_round_input_vtxos()
-			.await?
-			.into_iter()
-			.map(Into::into)
-			.collect())
+		self.vtxos_with_verdicts(self.inner.pending_round_input_vtxos().await?).await
 	}
 
 	pub async fn pending_lightning_send_vtxos(&self) -> Result<Vec<types::Vtxo>, Error> {
-		Ok(self
-			.inner
-			.pending_lightning_send_vtxos()
-			.await?
-			.into_iter()
-			.map(Into::into)
-			.collect())
+		self.vtxos_with_verdicts(self.inner.pending_lightning_send_vtxos().await?).await
 	}
 
 	// ------------------------------------------------------------------------
@@ -2528,6 +2502,7 @@ mod tests {
 			lightning_receive_claim_retries: None,
 			user_agent: None,
 			vtxo_key_gap_limit: None,
+			refresh_cosigners: None,
 		}
 	}
 
