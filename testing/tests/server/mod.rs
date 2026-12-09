@@ -4,6 +4,7 @@ mod board;
 mod board_legacy;
 mod block_index;
 mod cosigners;
+mod expiry_payout;
 mod forfeit;
 mod lightning;
 mod mailbox;

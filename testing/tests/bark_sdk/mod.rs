@@ -13,6 +13,7 @@ mod balance;
 mod board;
 mod cosigners;
 mod exit;
+mod expiry_payout;
 mod htlc;
 mod import;
 mod lightning;
