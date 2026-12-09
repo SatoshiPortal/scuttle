@@ -114,7 +114,8 @@ pub async fn get_vtxo_by_id(
 {
 	let stmt = tx.prepare_typed("
 		SELECT id, vtxo_id, vtxo, expiry, oor_spent_txid, spent_in_round, offboarded_in,
-			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at
+			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at,
+			EXISTS(SELECT 1 FROM expiry_payout_vtxo d WHERE d.vtxo_id=vtxo.vtxo_id) AS decided_for_payout
 		FROM vtxo
 		WHERE vtxo_id = $1;
 	", &[Type::TEXT]).await?;
@@ -136,7 +137,8 @@ pub async fn get_existing_vtxos_by_id(
 {
 	let statement = tx.prepare_typed("
 		SELECT id, vtxo_id, vtxo, expiry, oor_spent_txid, spent_in_round, offboarded_in,
-			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at
+			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at,
+			EXISTS(SELECT 1 FROM expiry_payout_vtxo d WHERE d.vtxo_id=vtxo.vtxo_id) AS decided_for_payout
 		FROM vtxo
 		WHERE vtxo_id = ANY($1);
 	", &[Type::TEXT_ARRAY]).await?;
@@ -190,7 +192,8 @@ pub async fn get_vtxos_by_policy_page(
 ) -> anyhow::Result<Vec<VtxoState<Full, ServerVtxoPolicy>>> {
 	let statement = tx.prepare_typed("
 		SELECT id, vtxo_id, vtxo, expiry, oor_spent_txid, spent_in_round, offboarded_in,
-			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at
+			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at,
+			EXISTS(SELECT 1 FROM expiry_payout_vtxo d WHERE d.vtxo_id=vtxo.vtxo_id) AS decided_for_payout
 		FROM vtxo
 		WHERE policy = $1 AND ($2::TEXT IS NULL OR vtxo_id > $2)
 		ORDER BY vtxo_id
@@ -243,7 +246,8 @@ pub async fn try_get_bare_vtxo_by_id(
 		SELECT id, vtxo_id, expiry, exit_delta, policy_type, policy,
 			server_pubkey, amount, anchor_point,
 			oor_spent_txid, spent_in_round, offboarded_in,
-			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at
+			banned_until_height, confirmed_height, spend_state::TEXT AS spend_state, created_at, updated_at,
+			EXISTS(SELECT 1 FROM expiry_payout_vtxo d WHERE d.vtxo_id=vtxo.vtxo_id) AS decided_for_payout
 		FROM vtxo
 		WHERE vtxo_id = $1;
 	", &[Type::TEXT]).await?;
@@ -328,13 +332,17 @@ pub async fn delete_pending_participations_for_inputs(
 	let input_strs = inputs.iter().map(|i| i.to_string()).collect::<Vec<_>>();
 	let stmt = tx.prepare_typed(
 		"WITH stale AS (
-			SELECT DISTINCT rp.id
-			FROM round_participation rp
-			JOIN round_part_input rpi ON rpi.participation_id = rp.id
-			WHERE rp.round_id IS NULL AND rpi.vtxo_id = ANY($1)
+			SELECT id
+			FROM round_participation
+			WHERE round_id IS NULL AND id IN (
+				SELECT participation_id
+				FROM round_part_input
+				WHERE vtxo_id = ANY($1)
+			)
+			ORDER BY id
+			FOR UPDATE
 		),
 		deleted AS (
-			-- recheck: a concurrent finish_round may have assigned it meanwhile
 			DELETE FROM round_participation
 			WHERE id IN (SELECT id FROM stale) AND round_id IS NULL
 			RETURNING id

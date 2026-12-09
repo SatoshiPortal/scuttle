@@ -188,6 +188,10 @@ pub fn funding_script_pubkey(
 pub enum BoardFundingError {
 	#[error("vtxo amount is zero")]
 	ZeroAmount,
+	#[error("funding value {funding_value} exceeds maximum bitcoin supply")]
+	FundingValueTooHigh {
+		funding_value: Amount,
+	},
 	#[error("funding value {funding_value} is below the vtxo amount {vtxo_amount}")]
 	FundingValueBelowVtxoAmount {
 		vtxo_amount: Amount,
@@ -541,6 +545,9 @@ impl UncheckedBoardParams {
 		}
 
 		let funding_value = funding_txout.value;
+		if funding_value > Amount::MAX_MONEY {
+			return Err(BoardFundingError::FundingValueTooHigh { funding_value }.into());
+		}
 		let fee = funding_value.checked_sub(vtxo_amount)
 			.ok_or(BoardFundingError::FundingValueBelowVtxoAmount { vtxo_amount, funding_value })?;
 		let utxo = OutPoint::new(unsigned_funding_tx.compute_txid(), funding_vout);

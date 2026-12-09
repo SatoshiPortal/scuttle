@@ -270,6 +270,7 @@ async fn run_xpub(
 	holder: &Option<VtxoLockHolder>,
 ) -> anyhow::Result<Option<(u32, Option<Vec<u8>>)>> {
 	let (mut srv, ark_info) = wallet.require_server().await?;
+	let payouts = srv.expiry_payouts().await;
 
 	let expiry = jiff::Timestamp::now() + std::time::Duration::from_secs(60);
 	let auth = XpubRecoveryAuthorization::new(
@@ -320,11 +321,24 @@ async fn run_xpub(
 		max_index = max_index.max(Some(index));
 
 		// A step re-run after a crash finds the VTXOs it stored already.
-		if let Some(stored) = wallet.inner.db.get_wallet_vtxo(vtxo.id()).await? {
+		// Check local state before acting on the server's owner_mailbox so a
+		// misbehaving server cannot delete an already-accepted local VTXO.
+		let stored = wallet.inner.db.get_wallet_vtxo(vtxo.id()).await?;
+		if let Some(ref stored) = stored {
 			if stored.state != staged_state {
-				report.push_decided(&stored);
+				report.push_decided(stored);
 				continue;
 			}
+		}
+
+		if payouts && entry.owner_mailbox != wallet.mailbox_keypair().public_key().serialize() {
+			warn!("Recovery vtxo {} has the owner mailbox of another wallet", vtxo.id());
+			if stored.is_some() {
+				wallet.inner.db.remove_vtxo(vtxo.id()).await
+					.context("failed to drop foreign recovery VTXO")?;
+			}
+			report.push_foreign(&vtxo);
+			continue;
 		}
 
 		let adoption = VtxoSpendState::try_from(entry.spend_state)

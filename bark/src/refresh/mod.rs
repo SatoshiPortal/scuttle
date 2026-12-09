@@ -633,6 +633,11 @@ impl Wallet {
 							warn!("Server rejected {} unusable input(s) of a scheduled \
 								refresh ({:?}); scheduling the rest", rejected.len(), rejected,
 							);
+							// A VTXO refused because it is decided for an expiry payout
+							// stays due for refresh until the wallet marks it spent.
+							if let Err(e) = self.check_expiry_payout(&rejected).await {
+								warn!("Error checking rejected VTXOs for an expiry payout: {:#}", e);
+							}
 							report.excluded.extend(rejected.iter().map(|id| (*id, planned.height)));
 							excluded.extend(rejected);
 							progressed = true;

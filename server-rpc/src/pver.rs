@@ -43,3 +43,23 @@ pub const PROTOCOL_VERSION_HASHLOCK_CLAUSES: u64 = 5;
 /// Old clients cannot parse VTXOs with this genesis transition, so the server
 /// should not send them such VTXOs.
 pub const PROTOCOL_VERSION_SCRIPT_ARKOOR: u64 = 6;
+
+/// Scuttle version that adds expiry payouts.
+///
+/// It includes every upstream version up to [PROTOCOL_VERSION_SCRIPT_ARKOOR].
+/// It adds the owner mailbox on board, arkoor, round and Lightning requests
+/// and the expiry payout status of a VTXO. A server in expiry payout mode
+/// accepts only this version.
+pub const PROTOCOL_VERSION_SCUTTLE_EXPIRY_PAYOUT: u64 = 1001;
+
+pub fn is_payout_version(version: u64) -> bool {
+	version == PROTOCOL_VERSION_SCUTTLE_EXPIRY_PAYOUT
+}
+
+/// The upstream features that the negotiated wire version actually supports.
+pub fn upstream_version(version: u64) -> u64 {
+	match version {
+		PROTOCOL_VERSION_SCUTTLE_EXPIRY_PAYOUT => PROTOCOL_VERSION_SCRIPT_ARKOOR,
+		other => other,
+	}
+}

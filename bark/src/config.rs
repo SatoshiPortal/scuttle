@@ -440,6 +440,12 @@ pub struct Config {
 	/// The daemon settings, the `[daemon]` table of the config file.
 	#[serde(default)]
 	pub daemon: DaemonConfig,
+
+	/// Open the wallet only with an Ark server in expiry payout mode.
+	///
+	/// Default value: false
+	#[serde(default)]
+	pub require_expiry_payouts: bool,
 }
 
 impl Config {
@@ -474,6 +480,7 @@ impl Config {
 			change_vtxo_split_factor: 2,
 			vtxo_key_gap_limit: DEFAULT_VTXO_KEY_GAP_LIMIT,
 			daemon: DaemonConfig::default(),
+			require_expiry_payouts: false,
 		};
 
 		if network != Network::Bitcoin {

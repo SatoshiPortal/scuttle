@@ -9,6 +9,8 @@
 mod board;
 mod config;
 mod daemon;
+mod destination;
+mod expiry_payout;
 mod frontier;
 mod policy;
 mod signer;
@@ -16,6 +18,7 @@ mod signer;
 pub use self::board::BoardChainListener;
 pub use self::config::Config;
 pub use self::daemon::Daemon;
+pub use self::destination::SweepDestination;
 pub use self::frontier::{Frontier, FrontierChainListener};
 pub use self::signer::WatchmanSigner;
 
@@ -97,15 +100,16 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Context;
-use bitcoin::{Address, Amount, FeeRate, Transaction, TxIn, TxOut, Sequence, ScriptBuf, Weight, Witness, sighash};
+use bitcoin::{Amount, FeeRate, Transaction, TxIn, TxOut, Sequence, ScriptBuf, Weight, Witness, sighash};
 use bitcoin::Txid;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{info, trace, warn};
 
 use ark::{ServerVtxo, ServerVtxoPolicy, VtxoId};
 use ark::vtxo::VtxoPolicyKind;
 use ark::vtxo::policy::signing::VtxoSigner;
-use bitcoin_ext::{BlockHeight, BlockRef, TransactionExt, TxStatus, P2TR_DUST};
+use bitcoin_ext::{BlockHeight, BlockRef, TransactionExt, TxStatus};
 use bitcoin_ext::rpc::BitcoinAsyncRpcExt;
 use bitcoin_ext::bdk::KEYCHAIN;
 use bitcoin_ext::cpfp::MakeCpfpFees;
@@ -214,8 +218,8 @@ pub struct Watchman {
 	block_table: BlockTable,
 	/// fee estimator
 	fee_estimator: Arc<FeeEstimator>,
-	/// Address where coins from claimed VTXOs are sent.
-	drain_spk: ScriptBuf,
+	/// Operator destination for claims and expiry payout change.
+	destination: SweepDestination,
 	/// Wallet used to pay fees for progress transactions.
 	watchman_wallet: InstrumentedLock<PersistedWallet>,
 	/// Shared with the SyncManager, which feeds it chain events.
@@ -232,7 +236,7 @@ impl Watchman {
 		db: Db,
 		block_table: BlockTable,
 		fee_estimator: Arc<FeeEstimator>,
-		drain_address: Address,
+		destination: impl Into<SweepDestination>,
 		wallet: InstrumentedLock<PersistedWallet>,
 		frontier: FrontierChainListener,
 		sync_height: watch::Receiver<BlockRef>,
@@ -244,7 +248,7 @@ impl Watchman {
 			db,
 			block_table,
 			fee_estimator,
-			drain_spk: drain_address.script_pubkey(),
+			destination: destination.into(),
 			watchman_wallet: wallet,
 			frontier,
 			sync_height,
@@ -259,32 +263,48 @@ impl Watchman {
 	pub fn start(self, rtmgr: RuntimeManager) -> WatchmanHandle {
 		let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(1);
 		tokio::spawn(async move {
-			self.run(rtmgr, ctrl_rx).await;
+			Arc::new(self).run(rtmgr, ctrl_rx).await;
 		});
 		WatchmanHandle { ctrl_tx }
 	}
 
-	async fn run(&self, rtmgr: RuntimeManager, mut ctrl_rx: tokio::sync::mpsc::Receiver<Ctrl>) {
+	async fn run(self: Arc<Self>, rtmgr: RuntimeManager, mut ctrl_rx: tokio::sync::mpsc::Receiver<Ctrl>) {
 		info!("Starting Watchman...");
 		let _worker = rtmgr.spawn_critical("Watchman");
 
 		let mut reaction_timer = tokio::time::interval(self.config.reaction_interval);
 		let mut sweep_timer = tokio::time::interval(self.config.sweep_interval);
+		let mut completed = self.sync_height.clone();
+		let mut expiry_sweeps = JoinSet::new();
+		let mut sweep_pending = false;
 		loop {
 			tokio::select! {
+				// Payout mode runs the sweep pass on each block, in a background
+				// task. During a long pass, the next send runs after a new
+				// block and the current tree decision. Reactions run separately.
+				Ok(()) = completed.changed(), if self.db.expiry_payouts() => {
+					self.enqueue_expiry_sweep(&mut expiry_sweeps, &mut sweep_pending);
+				},
 				_ = reaction_timer.tick() => {
 					self.process_reactions_logged().await;
 					reaction_timer.reset();
 				},
 				_ = sweep_timer.tick() => {
-					self.process_sweeps_logged().await;
+					self.run_sweeps(&mut expiry_sweeps, &mut sweep_pending).await;
 					sweep_timer.reset();
+				},
+				Some(result) = expiry_sweeps.join_next(), if !expiry_sweeps.is_empty() => {
+					if let Err(error) = result { panic!("Expiry sweep task failed: {error}"); }
+					if sweep_pending {
+						sweep_pending = false;
+						self.enqueue_expiry_sweep(&mut expiry_sweeps, &mut sweep_pending);
+					}
 				},
 				Some(ctrl) = ctrl_rx.recv() => match ctrl {
 					// a manual trigger runs both loops so we fully catch up
 					Ctrl::TriggerSweep => {
 						self.process_reactions_logged().await;
-						self.process_sweeps_logged().await;
+						self.run_sweeps(&mut expiry_sweeps, &mut sweep_pending).await;
 						reaction_timer.reset();
 						sweep_timer.reset();
 					},
@@ -640,7 +660,7 @@ impl Watchman {
 		let mut claims = Vec::new();
 		let mut progress = Vec::new();
 		let mut sweeps = Vec::new();
-		let mut wait_volume = Amount::ZERO;
+		let mut wait_volume = 0u64;
 
 		let ctx = ActionContextFetcher {
 			config: &self.config,
@@ -651,7 +671,7 @@ impl Watchman {
 		for (confirmed_at, vtxo) in frontier.into_values() {
 			match ctx.get_action(&vtxo, confirmed_at).await {
 				Action::Wait => {
-					wait_volume += vtxo.amount();
+					wait_volume = wait_volume.saturating_add(vtxo.amount().to_sat());
 				},
 				Action::Progress { txid, deadline } => {
 					progress.push((deadline, txid, vtxo));
@@ -665,14 +685,14 @@ impl Watchman {
 			}
 		}
 
-		let claim_volume = claims.iter().map(|(_, v)| v.amount()).sum::<Amount>();
-		let progress_volume = progress.iter().map(|(_, _, v)| v.amount()).sum::<Amount>();
-		let sweep_volume = sweeps.iter().map(|v| v.amount()).sum::<Amount>();
+		let claim_volume = claims.iter().fold(0u64, |acc, (_, v)| acc.saturating_add(v.amount().to_sat()));
+		let progress_volume = progress.iter().fold(0u64, |acc, (_, _, v)| acc.saturating_add(v.amount().to_sat()));
+		let sweep_volume = sweeps.iter().fold(0u64, |acc, v| acc.saturating_add(v.amount().to_sat()));
 		crate::telemetry::set_frontier_metrics(
-			claim_volume.to_sat(),
-			progress_volume.to_sat(),
-			sweep_volume.to_sat(),
-			wait_volume.to_sat(),
+			claim_volume,
+			progress_volume,
+			sweep_volume,
+			wait_volume,
 		);
 
 		// Sort by deadline, soonest first
@@ -714,6 +734,9 @@ impl Watchman {
 	/// Sweeps have no deadline, so this runs on the much longer
 	/// [Config::sweep_interval].
 	pub async fn process_sweeps(&self) -> anyhow::Result<()> {
+		if self.db.expiry_payouts() {
+			return self.process_expiry_sweeps().await;
+		}
 		let work = self.scan_frontier().await?;
 
 		let spends = self.measure_mempool_spends(work.sweeps.iter().map(|v| v.id()).collect()).await;
@@ -835,9 +858,16 @@ impl Watchman {
 		vtxos: &[ServerVtxo],
 		fee_rate: FeeRate,
 	) -> anyhow::Result<()> {
-		let tx = self.build_claim_tx(vtxos, fee_rate).await?;
+		let (index, script) = match &self.destination {
+			SweepDestination::Fixed(script) => (None, script.clone()),
+			SweepDestination::Ranged(_) => {
+				let (_, index, script) = self.db.read(async |t| self.destination.script(t, &[]).await).await?;
+				(index, script)
+			},
+		};
+		let tx = self.build_claim_tx(vtxos, fee_rate, script).await?;
 		let txid = tx.compute_txid();
-		bcd::broadcast_tx(&self.bitcoind, &tx).await?;
+		self.broadcast_claim(vtxos, &tx, index).await?;
 
 		let total_output_value = tx.output.iter().map(|o| o.value).sum::<Amount>();
 		let total_input_value = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
@@ -853,6 +883,7 @@ impl Watchman {
 		&self,
 		vtxos: &[ServerVtxo],
 		fee_rate: FeeRate,
+		drain_spk: ScriptBuf,
 	) -> anyhow::Result<Transaction> {
 		let mut inputs = Vec::with_capacity(vtxos.len());
 		let mut clauses = Vec::with_capacity(vtxos.len());
@@ -905,7 +936,7 @@ impl Watchman {
 
 		// Output weight (non-witness data * 4)
 		// TxOut: 8 bytes value + varint script_pubkey_len + script_pubkey
-		let output_weight = 4 * (8 + 1 + self.drain_spk.len());
+		let output_weight = 4 * (8 + 1 + drain_spk.len());
 
 		// Transaction overhead weight:
 		// - version: 4 bytes * 4 = 16
@@ -921,12 +952,12 @@ impl Watchman {
 		let fee = fee_rate.fee_wu(total_weight)
 			.context("fee computation overflow")?;
 		let output_amount = match total_input_amount.checked_sub(fee) {
-			Some(rem) if rem >= P2TR_DUST => rem,
+			Some(rem) if rem >= drain_spk.minimal_non_dust() => rem,
 			_ => bail!("insufficient funds: input {} < fee {}", total_input_amount, fee),
 		};
 
 		let output = TxOut {
-			script_pubkey: self.drain_spk.clone(),
+			script_pubkey: drain_spk,
 			value: output_amount,
 		};
 

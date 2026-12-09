@@ -280,6 +280,15 @@ impl Wallet {
 	/// If a message cannot be processed yet, the sync stops at that message and returns `Ok`.
 	/// The next sync retries it from the same checkpoint.
 	pub async fn sync_mailbox(&self) -> anyhow::Result<()> {
+		self.sync_mailbox_messages().await?;
+		if self.expiry_payouts().await {
+			self.sync_pending_arkoor_receives().await?;
+		}
+		Ok(())
+	}
+
+	/// Full wallet sync retries checkpointed receives concurrently with mailbox polling.
+	pub(crate) async fn sync_mailbox_messages(&self) -> anyhow::Result<()> {
 		let (mut srv, _) = self.require_server().await?;
 
 		// we should be able to do all our syncing in 10 minutes

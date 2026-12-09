@@ -45,7 +45,9 @@ use crate::database;
 use crate::database::block::BlockTable;
 use crate::database::htlc_vtxo;
 use crate::database::hold::{self as hold_db, HoldTransition};
-use crate::database::ln::{LightningNodeId, LightningHtlcSubscription, LightningHtlcSubscriptionStatus};
+use crate::database::ln::{
+	LightningNodeId, LightningHtlcSubscription, LightningHtlcSubscriptionStatus, LightningPaymentStatus,
+};
 use crate::ln::guard::{PaymentGuard, PaymentGuards};
 use crate::ln::htlc_recvs_expired;
 use crate::ln::node_manager::post_lightning_receive_notification;
@@ -211,14 +213,16 @@ impl ClnHoldProcess {
 	async fn try_lock_subscription(
 		&self,
 		htlc_subscription: &LightningHtlcSubscription,
-	) -> anyhow::Result<Option<PaymentGuard>> {
+	) -> anyhow::Result<Option<(PaymentGuard, LightningHtlcSubscription)>> {
 		let payment_hash = PaymentHash::from(*htlc_subscription.invoice.payment_hash());
 		let guard = self.payment_guards.lock(payment_hash).await;
 
-		let current = self.db.read(async |t|
+		let Some(current) = self.db.read(async |t|
 			t.get_htlc_subscription_by_id(htlc_subscription.id).await
-		).await?;
-		if current.is_none_or(|s| s.status != htlc_subscription.status) {
+		).await? else {
+			return Ok(None);
+		};
+		if current.status != htlc_subscription.status {
 			debug!("Lightning htlc subscription ({}) left {} before it could be \
 				canceled; leaving it alone.",
 				htlc_subscription.id, htlc_subscription.status,
@@ -226,7 +230,7 @@ impl ClnHoldProcess {
 			return Ok(None);
 		}
 
-		Ok(Some(guard))
+		Ok(Some((guard, current)))
 	}
 
 	/// For each subscription, verifies if incoming HTLCs have been accepted.
@@ -264,21 +268,27 @@ impl ClnHoldProcess {
 
 		let tip = self.sync_manager.chain_tip().height;
 		for htlc_subscription in htlc_subscriptions {
-			let Some(reason) = self.cancel_reason(&htlc_subscription, tip).await? else {
+			if self.cancel_reason(&htlc_subscription, tip).await?.is_none() {
+				continue;
+			}
+			let Some((_guard, current)) = self.try_lock_subscription(&htlc_subscription).await? else {
 				continue;
 			};
-			let Some(_guard) = self.try_lock_subscription(&htlc_subscription).await? else {
+			// Re-evaluate cancel_reason under the payment guard so a concurrent
+			// grant or state transition cannot be canceled based on a stale read.
+			let locked_tip = self.sync_manager.chain_tip().height;
+			let Some(reason) = self.cancel_reason(&current, locked_tip).await? else {
 				continue;
 			};
 			if let Err(e) = self.cancel_invoice_and_htlc_subscription(
 				&mut hold_client,
-				htlc_subscription.invoice.payment_hash(),
-				&htlc_subscription,
+				current.invoice.payment_hash(),
+				&current,
 				reason,
 			).await {
 				error!(
-					payment_hash = %htlc_subscription.payment_hash,
-					subscription_id = htlc_subscription.id,
+					payment_hash = %current.payment_hash,
+					subscription_id = current.id,
 					"Failed to cancel open hold subscription; continuing with remaining subscriptions: {:#}",
 					e,
 				);
@@ -322,7 +332,7 @@ impl ClnHoldProcess {
 					let watchman_tip = t.get_highest_block(BlockTable::Watchmand).await?.map(|b| b.height);
 					Ok((htlc_vtxos, watchman_tip))
 				}).await?;
-				if htlc_recvs_expired(&htlc_vtxos, tip, watchman_tip) {
+				if htlc_recvs_expired(self.db.expiry_payouts(), &htlc_vtxos, tip, watchman_tip) {
 					return Ok(Some("htlc-recv vtxos expired"));
 				}
 
@@ -370,6 +380,12 @@ impl ClnHoldProcess {
 		if htlc_subscription.status != LightningHtlcSubscriptionStatus::Created {
 			return Ok(false);
 		}
+
+		// Serialize with intra-Ark start_payment and timeout cancellation on the same hash.
+		let Some((_guard, current)) = self.try_lock_subscription(htlc_subscription).await? else {
+			return Ok(false);
+		};
+		let htlc_subscription = &current;
 
 		let mut hold_client = match &self.hold_rpc {
 			Some(client) => client.clone(),
@@ -636,9 +652,51 @@ impl ClnHoldProcess {
 		htlc_subscription: &LightningHtlcSubscription,
 		reason: &str,
 	) -> anyhow::Result<()> {
-		hold_client.cancel(hold::CancelRequest {
-			payment_hash: payment_hash.to_byte_array().to_vec(),
+		let hash = PaymentHash::from(*payment_hash);
+		let mut cln_already_cancelled = false;
+		let (has_settlement, has_fulfilled_grant, is_intra_ark) = self.db.read(async |t| {
+			let has_settlement = t.get_htlc_settlement_by_payment_hash(hash).await?.is_some();
+			let has_fulfilled_grant = t.query_opt("
+				SELECT 1 FROM vtxo v
+				JOIN htlc_vtxo h ON h.id = v.id
+				WHERE v.lightning_htlc_subscription_id = $1
+					AND h.direction = 'outgoing'
+					AND (h.offchain_resolution = 'fulfilled' OR h.chain_resolution = 'fulfilled')
+				LIMIT 1
+			", &[&htlc_subscription.id]).await?.is_some();
+			let is_intra_ark = t.get_lightning_payment_attempt_by_subscription_id(
+				htlc_subscription.id,
+			).await?.is_some();
+			Ok((has_settlement, has_fulfilled_grant, is_intra_ark))
 		}).await?;
+		ensure!(!has_fulfilled_grant, "receive grant was already fulfilled, refusing to cancel");
+		// Only subscriptions with granted HTLC-recv VTXOs (`HtlcsReady`) or linked
+		// intra-Ark payments have exposure to an existing `htlc_settlement` preimage;
+		// `Created`/`Accepted` external receives with no granted VTXOs must remain
+		// cancellable so inbound LN HTLCs fail back cleanly if the hash settled elsewhere.
+		let guard_settlement = htlc_subscription.status == LightningHtlcSubscriptionStatus::HtlcsReady
+			|| is_intra_ark;
+		if has_settlement && guard_settlement {
+			ensure!(!is_intra_ark, "intra-Ark receive already has a stored settlement, refusing to cancel");
+			// External receive with granted VTXOs and a known preimage (e.g. from on-chain
+			// extraction or pre-settle claim): refuse to cancel an active CLN hold invoice;
+			// only allow cancelling the DB subscription if CLN already reports Cancelled.
+			let invoice_str = htlc_subscription.invoice.to_string();
+			let state = crate::ln::node_manager::hold_invoice_state(
+				hold_client, hash, &invoice_str,
+			).await?;
+			ensure!(
+				state == Some(InvoiceState::Cancelled as i32),
+				"external receive already has a stored settlement and CLN hold invoice is not cancelled",
+			);
+			cln_already_cancelled = true;
+		}
+
+		if !cln_already_cancelled {
+			hold_client.cancel(hold::CancelRequest {
+				payment_hash: payment_hash.to_byte_array().to_vec(),
+			}).await?;
+		}
 
 		slog!(LightningReceiveCanceled,
 			payment_hash: htlc_subscription.payment_hash,
@@ -649,8 +707,35 @@ impl ClnHoldProcess {
 		// status we saw. A subscription settled in the meantime keeps its
 		// settlement, and its payment attempt is left alone.
 		let node_id = self.node_id;
-		let hash = PaymentHash::from(*payment_hash);
 		let canceled = self.db.write(async |t| {
+			let fulfilled = t.query_opt("
+				SELECT 1 FROM vtxo v
+				JOIN htlc_vtxo h ON h.id = v.id
+				WHERE v.lightning_htlc_subscription_id = $1
+					AND h.direction = 'outgoing'
+					AND (h.offchain_resolution = 'fulfilled' OR h.chain_resolution = 'fulfilled')
+				LIMIT 1
+			", &[&htlc_subscription.id]).await?.is_some();
+			ensure!(!fulfilled, "receive grant was already fulfilled, refusing to cancel");
+			let attempt = if t.expiry_payouts() {
+				t.get_lightning_payment_attempt_by_subscription_id(htlc_subscription.id).await?
+			} else {
+				None
+			};
+			if let Some(ref attempt) = attempt {
+				// A receive whose intra-Ark payment went through is owed to the
+				// receiver: canceling it would keep the sender's VTXOs and the
+				// receiver's grant both.
+				ensure!(attempt.status != LightningPaymentStatus::Succeeded,
+					"the payment funding this receive succeeded, refusing to cancel it");
+			}
+			if !cln_already_cancelled
+				&& (htlc_subscription.status == LightningHtlcSubscriptionStatus::HtlcsReady
+					|| is_intra_ark
+					|| attempt.is_some())
+			{
+				t.ensure_not_settled(hash).await?;
+			}
 			let canceled = t.store_lightning_htlc_subscription_status(
 				htlc_subscription.id,
 				LightningHtlcSubscriptionStatus::Canceled,

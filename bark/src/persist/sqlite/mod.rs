@@ -9,6 +9,7 @@
 //! lifecycle data, Lightning receives, exit tracking, and sync metadata.
 
 mod convert;
+mod expiry_payout;
 mod migrations;
 mod query;
 mod timestamp;
@@ -37,7 +38,7 @@ use crate::movement::update::MovementUpdate;
 use crate::persist::{BarkPersister, RoundStateId, StoredRoundState, Unlocked};
 use crate::persist::models::{PaidInvoice, SettledLightningReceive, StoredBoard, StoredExit};
 use crate::round::RoundState;
-use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
+use crate::vtxo::{ExpiryPayoutState, VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
 
 
 /// The default sqlite db file for when no file path was provided
@@ -337,6 +338,18 @@ impl BarkPersister for SqliteClient {
 		tx.commit().context("Failed to commit transaction")
 	}
 
+	async fn set_vtxo_expiry_payout_state(
+		&self,
+		vtxo_id: VtxoId,
+		payout_state: ExpiryPayoutState,
+	) -> anyhow::Result<WalletVtxo> {
+		let mut conn = self.connect()?;
+		let tx = conn.transaction()?;
+		let vtxo = expiry_payout::set_vtxo_expiry_payout_state(&tx, vtxo_id, payout_state)?;
+		tx.commit()?;
+		Ok(vtxo)
+	}
+
 	async fn get_last_vtxo_key_index(&self) -> anyhow::Result<Option<u32>> {
 		let conn = self.connect()?;
 		query::get_last_vtxo_key_index(&conn)
@@ -597,6 +610,7 @@ mod test {
 		db.init_wallet(&WalletProperties {
 			network: Network::Signet,
 			fingerprint,
+			mailbox_pubkey: None,
 			server_pubkey: None,
 			server_mailbox_pubkey: None,
 		}).await.unwrap();

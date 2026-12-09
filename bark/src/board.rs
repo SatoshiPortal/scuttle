@@ -195,7 +195,7 @@ impl<'a> BoardBuilder<'a> {
 	}
 
 	async fn make_funding_address(&self) -> anyhow::Result<BoardFundingSession> {
-		let (_, ark_info) = self.wallet.require_server().await?;
+		let (mut srv, ark_info) = self.wallet.require_server().await?;
 		let tip = self.wallet.inner.chain.tip().await?;
 		let expiry_height = self.expiry_height.unwrap_or(
 			tip + self.wallet.inner.config.board_lifetime.min(ark_info.vtxo_lifetime),
@@ -212,7 +212,6 @@ impl<'a> BoardBuilder<'a> {
 		);
 
 		let (user_keypair, _) = self.wallet.derive_store_next_keypair().await?;
-		let (mut srv, _) = self.wallet.require_server().await?;
 		let resp = srv.board_client.start_cosign_session(protos::Empty {}).await
 			.context("error preparing board")?.into_inner();
 		let session = BoardSession {
@@ -549,8 +548,11 @@ impl Wallet {
 					unsigned_funding_tx: board_psbt.unsigned_tx.clone(),
 					funding_vout: vout,
 				};
+				let owner = if srv.expiry_payouts().await {
+					Some(self.mailbox_identifier().to_blinded(ark_info.mailbox_pubkey, &user_keypair)?)
+				} else { None };
 				let (vtxo, exit_sig, cosign_attestation) = cosign_board(
-					&mut srv, &unchecked, &user_keypair, &session.server_pub_nonce,
+					&mut srv, &unchecked, &user_keypair, &session.server_pub_nonce, owner,
 				).await?;
 				(vtxo, Some((unchecked, exit_sig, cosign_attestation)))
 			},
@@ -671,10 +673,16 @@ async fn cosign_board(
 	unchecked: &UncheckedBoardParams,
 	user_keypair: &Keypair,
 	server_pub_nonce: &musig::PublicNonce,
+	owner: Option<ark::mailbox::BlindedMailboxIdentifier>,
 ) -> anyhow::Result<(Vtxo<Full>, schnorr::Signature, Vec<u8>)> {
 	let params = unchecked.clone().check().context("invalid board parameters")?;
 	let (user_pub_nonce, user_partial_sig) = params.user_sign(user_keypair, server_pub_nonce)?;
 	let resp = srv.board_client.cosign_board(protos::board_server::CosignBoardRequest {
+		payout_owner: owner.map(|id| protos::board_server::PayoutOwner {
+			blinded_mailbox_id: <[u8; 33]>::from(id).to_vec(),
+			register_attestation: ark::board::BoardRegisterAttestation::new(params.utxo(), id, user_keypair)
+				.signature().serialize().to_vec(),
+		}),
 		board: Some(unchecked.into()),
 		unsigned_funding_tx: bitcoin::consensus::serialize(&unchecked.unsigned_funding_tx),
 		user_pub_nonce: user_pub_nonce.serialize().to_vec(),

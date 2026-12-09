@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use anyhow::Context;
 use bitcoin::hashes::Hash;
+use bitcoin::secp256k1::PublicKey;
 use bitcoin::{Transaction, Txid};
 use bitcoin::consensus::serialize;
 use tokio_postgres::types::Type;
@@ -24,7 +25,7 @@ use crate::round::InteractiveParticipation;
 
 
 impl<'t> Tx<'t> {
-	#[tracing::instrument(skip(self, unsigned_funding_tx, input_vtxos, signed_tree, interactive_participations))]
+	#[tracing::instrument(skip(self, unsigned_funding_tx, input_vtxos, signed_tree, interactive_participations, owner_bindings))]
 	pub async fn finish_round(
 		&self,
 		round_seq: RoundSeq,
@@ -32,7 +33,10 @@ impl<'t> Tx<'t> {
 		input_vtxos: impl IntoIterator<Item = VtxoId>,
 		signed_tree: &CachedSignedVtxoTree,
 		interactive_participations: &HashMap<UnlockHash, InteractiveParticipation>,
+		owner_bindings: &[(VtxoId, PublicKey)],
 	) -> anyhow::Result<()> {
+		let input_vtxos = input_vtxos.into_iter().collect::<Vec<_>>();
+		self.guard_round_finish(&input_vtxos, signed_tree).await?;
 		let funding_txid = unsigned_funding_tx.compute_txid();
 		info!("Storing finished round with funding txid {}", funding_txid);
 
@@ -55,38 +59,19 @@ impl<'t> Tx<'t> {
 		).await?;
 		let round_id = row.get::<_, i64>("id");
 
-		// store round participations for the interactive participants
-		let remove_existing_stmt = self.prepare_typed(
-			"WITH deleted AS (
-				DELETE FROM round_participation
-				WHERE id IN (
-					SELECT participation_id
-					FROM round_part_input
-					WHERE vtxo_id = ANY($1)
-				)
-				RETURNING id
-			),
-			_inputs AS (
-				DELETE FROM round_part_input
-				WHERE participation_id IN (SELECT id FROM deleted)
-			),
-			_outputs AS (
-				DELETE FROM round_part_output
-				WHERE participation_id IN (SELECT id FROM deleted)
-			)
-			SELECT id FROM deleted", &[Type::TEXT_ARRAY],
-		).await?;
-		for (unlock_hash, part) in interactive_participations {
-			// remove any existing ones, but if the round was not full,
-			// this should already have happened
-			let input_strings = part.inputs.iter().map(|i| i.to_string()).collect::<Vec<_>>();
-			let existing = self.execute(&remove_existing_stmt, &[&input_strings]).await?;
-			if existing > 0 {
-				debug!("Had to remove existing hark participation for interactive participant \
-					with input ids: {:?}", part.inputs,
-				);
-			}
-
+		// Store round participations for the interactive participants in a
+		// deterministic order, clearing any stale pending delegated
+		// participations (round_id IS NULL) in one sorted lock pass first.
+		let mut sorted_interactive = interactive_participations.iter().collect::<Vec<_>>();
+		sorted_interactive.sort_by_key(|(hash, _)| **hash);
+		let all_interactive_inputs = sorted_interactive.iter()
+			.flat_map(|(_, part)| part.inputs.iter().copied())
+			.collect::<Vec<_>>();
+		let existing = query::delete_pending_participations_for_inputs(self, &all_interactive_inputs).await?;
+		if existing > 0 {
+			debug!("Removed {} existing pending hark participations for interactive participants", existing);
+		}
+		for (unlock_hash, part) in sorted_interactive {
 			query::store_round_participation(
 				&self,
 				*unlock_hash,
@@ -113,7 +98,8 @@ impl<'t> Tx<'t> {
 			.upsert_unsigned_tx(signed_tree.unsigned_leaf_txs().iter().map(Transaction::compute_txid))
 			.insert_oor_spent_vtxos(signed_tree.internal_vtxos())
 			.insert_unclaimed_vtxos(signed_tree.output_vtxos().map(ServerVtxo::from))
-			.mark_vtxos_round_spent(input_vtxos.into_iter().map(|id| (id, round_id)));
+			.mark_vtxos_round_spent(input_vtxos.into_iter().map(|id| (id, round_id)))
+			.bind_owner_mailboxes(owner_bindings.iter().copied())?;
 		tree::execute_vtxo_tree_update(&self, update).await?;
 
 		// register the funding output vtxos directly into the frontier
@@ -273,6 +259,8 @@ impl<'t> Tx<'t> {
 			unlock_hash, inputs,
 		);
 
+		self.guard_spend_changes(inputs).await?;
+
 		// check that all inputs are free
 		for vtxo in query::get_vtxos_by_id(&self, inputs).await? {
 			vtxo.check_spendable(chain_tip)?;
@@ -308,6 +296,8 @@ impl<'t> Tx<'t> {
 		if vtxo_ids.is_empty() {
 			return Ok(());
 		}
+
+		self.guard_forfeit_commit(vtxo_ids, unlock_hash).await?;
 
 		let vtxo_id_strs = vtxo_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
 		let serialized = forfeits.iter().map(|ff| serialize(ff)).collect::<Vec<_>>();
@@ -396,13 +386,13 @@ impl<'t> Tx<'t> {
 		Ok(())
 	}
 
-	pub async fn remove_round_participation(
+	pub async fn remove_pending_round_participation(
 		&self,
 		unlock_hash: UnlockHash,
 	) -> anyhow::Result<bool> {
 		let stmt = self.prepare_typed(
 			"WITH deleted AS (
-				DELETE FROM round_participation WHERE unlock_hash = $1
+				DELETE FROM round_participation WHERE unlock_hash = $1 AND round_id IS NULL
 				RETURNING id
 			),
 			_inputs AS (

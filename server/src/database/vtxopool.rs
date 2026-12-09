@@ -1,6 +1,7 @@
 
 use std::ops::Deref;
 
+use anyhow::Context;
 use futures::{Stream, TryStreamExt};
 use postgres_types::Type;
 use tokio_postgres::Row;
@@ -112,6 +113,27 @@ impl<'t> Tx<'t> {
 		let ids = ids.into_iter().map(|id| id.to_string()).collect::<Vec<_>>();
 		self.execute(&stmt, &[&ids]).await?;
 		Ok(())
+	}
+
+	/// Retire all unspent pool entries sharing `anchor_point` so the pool stops
+	/// selecting a capped tree while `vtxo.spend_state = 'pool'` stays intact for
+	/// watchmand expiry sweeps.
+	pub async fn retire_vtxopool_vtxos_for_anchor(
+		&self,
+		anchor_point: &str,
+	) -> anyhow::Result<Vec<VtxoId>> {
+		let rows = self.query("
+			UPDATE vtxo_pool vp
+			SET spent_at = NOW()
+			FROM vtxo v
+			WHERE vp.vtxo_id = v.vtxo_id
+				AND vp.spent_at IS NULL
+				AND v.anchor_point = $1
+			RETURNING vp.vtxo_id
+		", &[&anchor_point]).await?;
+		rows.into_iter()
+			.map(|row| row.get::<_, &str>("vtxo_id").parse().context("invalid vtxo_id in vtxo_pool"))
+			.collect()
 	}
 }
 

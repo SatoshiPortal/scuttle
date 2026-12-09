@@ -44,9 +44,16 @@ use crate::database::ln::{
 	LightningHtlcSubscription, LightningHtlcSubscriptionStatus, LightningPaymentStatus,
 };
 use crate::error::ContextExt;
+use crate::owner_mailbox::DestinationBindings;
 use crate::{check_max_amount, telemetry, Server, CAPTAIND_API_KEY};
 
 
+
+/// The blocks past the expiry of a new HTLC send that a payout server
+/// accepts on an HTLC, for a client whose tip is ahead of the server's. In
+/// payout mode an HTLC that has not expired holds the payout of its whole
+/// tree, so its expiry must stay close to the one the server asks for.
+const PAYOUT_HTLC_EXPIRY_SLACK: BlockDelta = BlockDelta::new(6);
 
 /// Validate the client-requested HTLC-recv VTXO expiry leaves at
 /// least `htlc_expiry_delta` blocks of settlement margin below the
@@ -91,7 +98,10 @@ fn validate_htlc_recv_expiry(
 /// Exits and resolutions are only known up to `watchman_tip`, so expiry is
 /// judged at the lower of that and `tip`. Without a watchman, or without any
 /// HTLC-recv vtxo, nothing counts as expired.
+/// In expiry payout mode a fulfilled grant never expires, and an on-chain
+/// revocation needs six confirmations before the sender can be refunded.
 pub(crate) fn htlc_recvs_expired(
+	expiry_payouts: bool,
 	htlc_vtxos: &[HtlcVtxo],
 	tip: BlockHeight,
 	watchman_tip: Option<BlockHeight>,
@@ -101,13 +111,20 @@ pub(crate) fn htlc_recvs_expired(
 	};
 	let height = std::cmp::min(tip, watchman_tip);
 
-	let htlc_recvs = htlc_vtxos.iter()
-		.filter(|h| h.direction() == HtlcDirection::Outgoing)
-		.collect::<Vec<_>>();
-	!htlc_recvs.is_empty() && htlc_recvs.iter().all(|h| {
-		height > h.htlc_expiry() && (
-			!h.vtxo.is_exited() || h.htlc.chain_resolution == Some(HtlcResolution::Revoked)
-		)
+	let mut grants = htlc_vtxos.iter().filter(|h| h.direction() == HtlcDirection::Outgoing).peekable();
+	grants.peek().is_some() && grants.all(|grant| {
+		if height <= grant.htlc_expiry() {
+			return false;
+		}
+		if !expiry_payouts {
+			return !grant.vtxo.is_exited() || grant.htlc.chain_resolution == Some(HtlcResolution::Revoked);
+		}
+		match grant.htlc.chain_resolution {
+			Some(HtlcResolution::Revoked) => grant.htlc.chain_resolution_height
+				.and_then(|block| height.checked_blocks_since(block)).is_some_and(|depth| depth >= 5),
+			Some(HtlcResolution::Fulfilled) => false,
+			None => !grant.vtxo.is_exited() && grant.htlc.offchain_resolution != Some(HtlcResolution::Fulfilled),
+		}
 	})
 }
 
@@ -196,10 +213,11 @@ fn validate_receive_claim(
 }
 
 impl Server {
-	#[tracing::instrument(skip(self, request))]
+	#[tracing::instrument(skip(self, request, destinations))]
 	pub async fn request_lightning_pay_htlc_cosign(
 		&self,
 		request: ArkoorPackageCosignRequest<VtxoId>,
+		destinations: &DestinationBindings,
 	) -> anyhow::Result<ArkoorPackageCosignResponse> {
 		let input_vtxo_ids = request.inputs().cloned().collect::<Vec<VtxoId>>();
 
@@ -285,6 +303,9 @@ impl Server {
 					sync your node and try again",
 				);
 			}
+			if self.config.expiry_payouts && requested_policy.htlc_expiry > expiry + PAYOUT_HTLC_EXPIRY_SLACK {
+				return badarg!("requested expiry is too high. our tip is {tip}");
+			}
 
 			if self.db.read(async |t| t.get_open_lightning_payment_attempt_by_payment_hash(
 				payment_hash,
@@ -301,7 +322,8 @@ impl Server {
 
 		slog!(LightningPayHtlcsRequested, payment_hash, expiry);
 
-		let (builder, _) = self.cosign_oor_with_builder(builder).await?;
+		let destinations = destinations.for_lightning_send();
+		let (builder, _) = self.cosign_oor_with_builder(builder, &destinations).await?;
 		Ok(builder.cosign_response())
 	}
 
@@ -314,9 +336,11 @@ impl Server {
 		htlc_vtxo_ids: Vec<VtxoId>,
 		mailbox_id: Option<ark::mailbox::MailboxIdentifier>,
 		retry_for: Option<Duration>,
+		intent_nonce: Option<Vec<u8>>,
+		source_owner_signature: Vec<u8>,
 	) -> anyhow::Result<()> {
-		//TODO(stevenroose) validate vtxo generally (based on input)
-		check_max_amount("lightning send", payment_amount, self.config.max_ln_send_amount)?;
+		// The send intent signs the retry time as the client requested it.
+		let requested_retry_for_secs = retry_for.map(|d| d.as_secs() as u32);
 
 		let retry_for = match retry_for {
 			None => self.config.cln_xpay_timeout,
@@ -333,6 +357,20 @@ impl Server {
 		let htlc_vtxos = self.db.read(async |t| t.get_user_vtxos_by_id(&htlc_vtxo_ids).await).await?;
 
 		slog!(LightningPaymentInitRequested, payment_hash, htlc_vtxo_ids: htlc_vtxo_ids.clone());
+
+		let intent_id = if self.config.expiry_payouts {
+			let intent = self.verify_send_intent(&invoice, payment_amount, &htlc_vtxo_ids, &htlc_vtxos,
+				mailbox_id, requested_retry_for_secs, intent_nonce, &source_owner_signature).await?;
+			// A request sent again after its reply was lost is acknowledged.
+			// The client learns the outcome from CheckLightningPayment.
+			let Some(intent_id) = intent else { return Ok(()) };
+			Some(intent_id)
+		} else {
+			None
+		};
+
+		//TODO(stevenroose) validate vtxo generally (based on input)
+		check_max_amount("lightning send", payment_amount, self.config.max_ln_send_amount)?;
 
 		let chain_tip = self.sync_manager.chain_tip().height;
 		let mut vtxos = vec![];
@@ -427,6 +465,7 @@ impl Server {
 			user_fee,
 			attempt_block_height,
 			retry_for,
+			intent_id,
 		).await?;
 
 		Ok(())
@@ -437,11 +476,12 @@ impl Server {
 		&self,
 		payment_hash: PaymentHash,
 		wait: bool,
+		source_ids: &[VtxoId],
 	) -> anyhow::Result<lightning_payment_status::PaymentStatus> {
 		let status = if wait {
-			self.lightning_manager.wait_payment_status(payment_hash).await?
+			self.lightning_manager.wait_payment_status(payment_hash, source_ids).await?
 		} else {
-			self.lightning_manager.get_payment_status(payment_hash).await?
+			self.lightning_manager.get_payment_status(payment_hash, source_ids).await?
 		};
 
 		Ok(match status {
@@ -455,9 +495,14 @@ impl Server {
 				// reason, and this is the failure path, so the extra read is
 				// rare. A missing attempt reports unspecified rather than
 				// failing the call.
-				let error = self.db.read(async |t|
-					t.get_latest_payment_attempt_by_payment_hash(payment_hash).await
-				).await.inspect_err(|e| {
+				let error = self.db.read(async |t| {
+					if !source_ids.is_empty() && self.config.expiry_payouts {
+						Ok(t.get_latest_payment_attempt_by_htlc_vtxos(source_ids).await?
+							.filter(|attempt| attempt.payment_hash == payment_hash))
+					} else {
+						t.get_latest_payment_attempt_by_payment_hash(payment_hash).await
+					}
+				}).await.inspect_err(|e| {
 					warn!("Failed to look up attempt for {}: {:#}", payment_hash, e);
 				}).ok().flatten().and_then(|a| a.error);
 				let kind = LightningFailureKind::classify(error.as_deref());
@@ -481,6 +526,7 @@ impl Server {
 	pub async fn revoke_lightning_pay_htlcs(
 		&self,
 		cosign_request: ArkoorPackageCosignRequest<VtxoId>,
+		destinations: &DestinationBindings,
 	) -> anyhow::Result<ArkoorPackageCosignResponse> {
 		let tip = self.chain_tip().height as BlockHeight;
 		let db = self.db.clone();
@@ -532,7 +578,6 @@ impl Server {
 		let attempt = db.read(async |t|
 			t.get_latest_payment_attempt_by_htlc_vtxos(&htlc_vtxo_ids).await
 		).await?;
-		let subscription_id = attempt.as_ref().and_then(|a| a.lightning_htlc_subscription_id);
 
 		// If payment not found but input vtxos are found, we can allow revoke
 		if let Some(attempt) = attempt {
@@ -543,7 +588,7 @@ impl Server {
 				},
 				_ if tip > input_policy.htlc_expiry => {
 					// Check one last time to see if it completed
-					let res = self.lightning_manager.get_payment_status(payment_hash).await;
+					let res = self.lightning_manager.get_payment_status(payment_hash, &htlc_vtxo_ids).await;
 					if let Ok(PaymentStatus::Success(_)) = res {
 						return badarg!("This lightning payment has completed");
 					}
@@ -555,12 +600,21 @@ impl Server {
 		// Output user vtxos from the revoke cosign go in as `unregistered`,
 		// matching the arkoor cosign path. They flip to spendable once the
 		// caller uploads the signed chain via register_vtxo_transactions.
+		let bindings = destinations.bindings_for_package(&builder, self.config.expiry_payouts)?;
+		let requested_mailboxes = bindings.iter().map(|(_, mailbox)| *mailbox).collect::<Vec<_>>();
 		let update = VtxoTreeUpdate::new()
 			.upsert_unsigned_tx(builder.virtual_transactions())
 			.insert_oor_spent_vtxos(builder.build_unsigned_internal_vtxos())
 			.insert_unregistered_vtxos(builder.build_unsigned_vtxos().map(ServerVtxo::from))
-			.mark_vtxos_oor_spent(builder.input_spend_info());
+			.mark_vtxos_oor_spent(builder.input_spend_info())
+			.bind_owner_mailboxes(bindings)?;
 		self.db.write(async |t| {
+			// Canonical lock order:
+			// vtxo -> RootMailboxCap -> HtlcSettlementWrite -> lightning_htlc_subscription,
+			// matching VtxoPool::send_arkoor, commit_expiry_root, and lock_watchman_claim_inputs.
+			t.guard_spend_changes(&htlc_vtxo_ids).await?;
+			t.lock_root_mailbox_caps(update.anchor_points()).await?;
+
 			// Re-check the settlement inside the write tx: the early gate and
 			// the eligibility read above both run in their own (read)
 			// transactions, so a payment can settle between them and this write.
@@ -569,6 +623,15 @@ impl Server {
 			// settled payment can no longer be refunded (which would
 			// double-pay the sender).
 			t.ensure_not_settled(payment_hash).await?;
+
+			// In payout mode a refund goes to the mailbox that owns the HTLCs,
+			// so a revocation cannot move value to another owner.
+			if self.config.expiry_payouts {
+				let owner = t.single_owner_mailbox(&htlc_vtxo_ids).await?;
+				if requested_mailboxes.iter().any(|mailbox| *mailbox != owner) {
+					return badarg!("lightning revocation output differs from source payout mailbox");
+				}
+			}
 
 			// For an intra-Ark payment the payee shares this payment hash via a
 			// receive subscription. The settlement check above only catches a
@@ -584,28 +647,34 @@ impl Server {
 			// user's receive on the same hash.
 			let htlc_vtxos = htlc_vtxo::get_htlc_vtxo_states_by_payment_hash(&t, payment_hash).await?;
 			let watchman_tip = t.get_highest_block(BlockTable::Watchmand).await?.map(|b| b.height);
-			let htlc_recvs_expired = htlc_recvs_expired(&htlc_vtxos, tip, watchman_tip);
-			let canceled = match subscription_id {
-				Some(id) => t.cancel_revocable_htlc_subscription(id, htlc_recvs_expired).await?,
-				None => None,
-			};
-			if let Some((status, htlc_recvs_granted)) = canceled {
-				// Stays committed even once the grants expired: the sender then
-				// refunds on-chain, where our preimage clause stays an alternative
-				// only until the sender spends the timeout branch.
-				let committed = match status {
-					LightningHtlcSubscriptionStatus::Settled => true,
-					LightningHtlcSubscriptionStatus::HtlcsReady => !htlc_recvs_expired,
-					LightningHtlcSubscriptionStatus::Canceled =>
-						htlc_recvs_granted && !htlc_recvs_expired,
-					LightningHtlcSubscriptionStatus::Created
-						| LightningHtlcSubscriptionStatus::Accepted => false,
-				};
-				if committed {
-					return badarg!(
-						"invoice receive is already committed (status: {status}), \
-						cannot revoke: the payment can still be claimed",
-					);
+			let htlc_recvs_expired = htlc_recvs_expired(
+				self.config.expiry_payouts, &htlc_vtxos, tip, watchman_tip,
+			);
+			// Check every subscription ever linked to any attempt on these HTLCs
+			// inside the write transaction (never relying on a single LIMIT 1
+			// read outside the tx, which a refused retry could shadow).
+			let subscription_ids = t.get_htlc_subscription_ids_by_htlc_vtxos(&htlc_vtxo_ids).await?;
+			for subscription_id in subscription_ids {
+				if let Some((status, htlc_recvs_granted)) = t.cancel_revocable_htlc_subscription(
+					subscription_id, htlc_recvs_expired,
+				).await? {
+					// Stays committed even once the grants expired: the sender then
+					// refunds on-chain, where our preimage clause stays an alternative
+					// only until the sender spends the timeout branch.
+					let committed = match status {
+						LightningHtlcSubscriptionStatus::Settled => true,
+						LightningHtlcSubscriptionStatus::HtlcsReady => !htlc_recvs_expired,
+						LightningHtlcSubscriptionStatus::Canceled =>
+							htlc_recvs_granted && !htlc_recvs_expired,
+						LightningHtlcSubscriptionStatus::Created
+							| LightningHtlcSubscriptionStatus::Accepted => false,
+					};
+					if committed {
+						return badarg!(
+							"invoice receive is already committed (status: {status}), \
+							cannot revoke: the payment can still be claimed",
+						);
+					}
 				}
 			}
 
@@ -701,9 +770,8 @@ impl Server {
 				return badarg!("Requested amount exceeds limit of {}", max);
 			}
 		}
-
-		if self.htlc_settler.is_settled(payment_hash).await?.is_some() {
-			return badarg!("invoice has already been paid");
+		if self.config.expiry_payouts && (claim_pubkey.is_none() || mailbox_id.is_none()) {
+			return badarg!("receive requires claim key and mailbox");
 		}
 
 		// A payment hash carries at most one subscription.
@@ -711,6 +779,12 @@ impl Server {
 			t.get_htlc_subscription_by_payment_hash(payment_hash).await
 		).await?;
 		if let Some(subscription) = subscription {
+			if self.config.expiry_payouts && (
+					subscription.claim_pubkey != claim_pubkey
+					|| self.db.read(async |t| t.get_lightning_receiver_mailbox_id(payment_hash).await).await? != mailbox_id
+				) {
+				return badarg!("invoice already exists for another claim key or mailbox");
+			}
 			match subscription.status {
 				LightningHtlcSubscriptionStatus::Created => {
 					let existing_expiry = subscription.invoice.expiry_time();
@@ -929,6 +1003,14 @@ impl Server {
 			self.config.htlc_expiry_delta,
 			htlc_recv_expiry,
 		)?;
+		// The grants of an intra-Ark receive can expire as late as the
+		// sender's HTLCs, so they get the same bound as a new send.
+		if self.config.expiry_payouts {
+			let tip = self.sync_manager.chain_tip().height;
+			if htlc_recv_expiry > tip + self.config.htlc_send_expiry_delta + PAYOUT_HTLC_EXPIRY_SLACK {
+				return badarg!("requested HTLC recv expiry is too high. our tip is {tip}");
+			}
+		}
 
 		let dest = ArkoorDestination {
 			total_amount: htlc_amount,
@@ -940,7 +1022,11 @@ impl Server {
 		// can still settle after the check above. Doing it in the transaction
 		// that stores the HTLC-recv vtxos means a refusal leaves no vtxo behind
 		// and puts the pool inputs back.
-		let vtxos = self.vtxopool.send_arkoor(self, dest, async |t, vtxos| {
+		let owner_mailbox = if self.config.expiry_payouts {
+			Some(self.db.read(async |t| t.get_lightning_receiver_mailbox_id(payment_hash).await).await?
+				.context("receive subscription has no payout mailbox")?.as_pubkey())
+		} else { None };
+		let vtxos = self.vtxopool.send_arkoor(self, dest, owner_mailbox, async |t, vtxos| {
 			t.update_lightning_htlc_subscription_with_htlcs(
 				sub.id,
 				vtxos.iter().map(|v| v.id()),
@@ -1030,13 +1116,14 @@ impl Server {
 		badarg!("this feature has been disabled by the server")
 	}
 
-	#[tracing::instrument(skip(self, payment_preimage, cosign_request))]
+	#[tracing::instrument(skip(self, payment_preimage, cosign_request, destinations))]
 	pub async fn claim_lightning_receive(
 		&self,
 		payment_hash: PaymentHash,
 		payment_preimage: Preimage,
 		cosign_request: ArkoorPackageCosignRequest<VtxoId>,
 		pver: u64,
+		destinations: &DestinationBindings,
 	) -> anyhow::Result<ArkoorPackageCosignResponse> {
 		// Held for the whole call, so no other call decides on this payment
 		// while the claim is validated, settled and cosigned.
@@ -1055,8 +1142,13 @@ impl Server {
 			.not_found([payment_hash], "no pending payment with this payment hash")?;
 
 		let is_self_payment = self.db.read(async |t|
-			t.get_open_lightning_payment_attempt_by_subscription_id(sub.id).await
+			t.get_lightning_payment_attempt_by_subscription_id(sub.id).await
 		).await?.is_some();
+
+		let captaind_tip = self.sync_manager.chain_tip().height;
+		let watchman_tip = self.db.read(async |t| t.get_highest_block(BlockTable::Watchmand).await).await?
+			.map(|b| b.height);
+		let effective_tip = watchman_tip.map_or(captaind_tip, |w| captaind_tip.max(w));
 
 		match sub.status {
 			// Cosigning releases the granted HTLC-recv VTXOs; that is only safe
@@ -1077,7 +1169,7 @@ impl Server {
 				};
 				validate_receive_claim(
 					lowest_incoming_htlc_expiry,
-					self.sync_manager.chain_tip().height,
+					effective_tip,
 					margin,
 				)?;
 			},
@@ -1095,6 +1187,19 @@ impl Server {
 
 		let mut htlc_vtxos = self.db.read(async |t| t.get_user_vtxos_by_id(&sub.htlc_vtxos).await).await?;
 		htlc_vtxos.sort_by_key(|v| v.vtxo_id);
+		if self.config.expiry_payouts && first_claim {
+			// Check both the HTLC expiry and the backing pool tree's expiry so
+			// forwarded claims cannot expire on the pool tree mid-claim.
+			let lowest_grant_expiry = htlc_vtxos.iter().map(|grant| {
+				let htlc_expiry = grant.vtxo.policy()
+					.as_server_htlc_recv().map(|policy| policy.htlc_expiry)
+					.context("receive grant has another policy")?;
+				Ok(htlc_expiry.min(grant.vtxo.expiry_height()))
+			}).collect::<anyhow::Result<Vec<_>>>()?
+				.into_iter().min().context("receive has no granted HTLC expiry")?;
+			validate_receive_claim(lowest_grant_expiry, effective_tip,
+				RECEIVE_CLAIM_EXPIRY_MARGIN).badarg("HTLC receive grant is too close to expiry")?;
+		}
 
 		// check that cosign request input vtxos and htlc vtxos match, and
 		// that none is banned: the claim outputs don't inherit a ban
@@ -1125,22 +1230,45 @@ impl Server {
 		};
 		let builder = self.validate_cosign_request(validation, cosign_request)
 			.badarg("invalid cosign request")?;
+		// Validate destination mailbox bindings before recording the preimage
+		// or settling the inbound hold invoice.
+		destinations.bindings_for_package(&builder, self.config.expiry_payouts)?;
 
 		// Record the preimage in the settler so the watchman signer/policy
 		// can find it if this VTXO ends up being claimed on-chain.
 		// The settler is the single source of truth for preimages; all
 		// settlement paths (cooperative and on-chain) converge here.
-		self.htlc_settler.settle(payment_preimage).await
-			.context("could not record htlc settlement")?;
+		// The same write refuses a grant that an expiry payout decided. The
+		// preimage of that receive is then never stored, so its payer is not
+		// charged.
+		let checkpoint = self.db.write(async |t| {
+			t.guard_spend_changes(&htlc_ids).await?;
+			if first_claim {
+				let id_strs = htlc_ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+				let unusable = t.query_opt("
+					SELECT vtxo_id FROM vtxo
+					WHERE vtxo_id = ANY($1)
+						AND (confirmed_height IS NOT NULL OR spend_state <> 'htlc-recv-unclaimed')
+					ORDER BY vtxo_id LIMIT 1
+				", &[&id_strs]).await?;
+				if let Some(row) = unusable {
+					let id: &str = row.get("vtxo_id");
+					return badarg!("receive grant {} is no longer unclaimed off-chain", id);
+				}
+			}
+			t.store_htlc_settlement(payment_preimage).await
+		}).await.context("could not record htlc settlement")?;
+		self.htlc_settler.notify_stored(checkpoint, payment_hash);
 
-		// Settle the hold invoice before releasing the grant, so the inbound
-		// HTLC is collected while it is still live.
-		if !is_self_payment && matches!(sub.status, LightningHtlcSubscriptionStatus::HtlcsReady) {
+		// Settle the hold invoice (or intra-Ark attempt) synchronously before
+		// releasing the grant, so the inbound HTLC / sender HTLC-send is
+		// discharged while still live and without depending on HoldSettler.
+		if matches!(sub.status, LightningHtlcSubscriptionStatus::HtlcsReady) {
 			self.lightning_manager.settle_invoice(sub.id, payment_preimage).await
 				.context("could not settle hold invoice, refusing to release the claim")?;
 		}
 
-		let (builder, _) = self.cosign_oor_with_builder(builder).await?;
+		let (builder, _) = self.cosign_oor_with_builder(builder, destinations).await?;
 		let vtxo_request = VtxoRequest {
 			amount: sub.amount(),
 			policy: vtxo_policy,

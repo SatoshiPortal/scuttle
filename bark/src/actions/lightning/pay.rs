@@ -29,6 +29,7 @@ use bitcoin_ext::BlockHeight;
 use server_rpc::protos::{self, lightning_payment_status};
 
 use crate::Wallet;
+use crate::vtxo::VtxoStateKind;
 use crate::actions::{
 	abort, or_retry, Advance, AdvanceError, IntoAdvanceResult,
 	GuardedCheckpoint, RetryUnlessRejected, WalletAction, WalletActionCheckpoint, WalletActionId,
@@ -93,6 +94,10 @@ pub struct LightningSend {
 	/// leaves it to the server, and for checkpoints predating this field.
 	#[serde(default)]
 	pub retry_for: Option<Duration>,
+	/// The nonce of the payment request that a server in expiry payout mode
+	/// requires to be signed. A retry sends the same signed request.
+	#[serde(default)]
+	pub intent_nonce: Option<[u8; 32]>,
 
 	// Mutable state:
 	pub progress: Progress,
@@ -179,7 +184,7 @@ impl WalletAction for LightningSend {
 				Progress::PaymentInitiated(htlcs.clone())
 			},
 			Progress::PaymentInitiated(htlcs) => {
-				match check_lightning_send_payment_status(wallet, &self).await.retry()? {
+				match check_lightning_send_payment_status(wallet, &self, htlcs).await.retry()? {
 					PaymentStatus::Success(preimage) => {
 						settle_lightning_send_payment(wallet, &self, htlcs, preimage).await?;
 						return Ok(Advance::Done);
@@ -209,11 +214,22 @@ impl WalletAction for LightningSend {
 				return Ok(Advance::Done);
 			},
 			Progress::RevocationStuck { htlcs, revocation } => {
-				let htlc_vtxos = wallet.inner.db.get_full_vtxos(&htlcs.vtxo_ids).await
-					.context("failed to hydrate htlc vtxos").retry()?;
-				wallet.register_vtxo_transactions_with_server(&htlc_vtxos).await
-					.context("failed to register lightning-send htlc vtxo transactions with server")
-					.retry()?;
+				if wallet.finish_paid_out_lightning_send(htlcs).await.retry()? {
+					return Ok(Advance::Done);
+				}
+				let live_ids = wallet.inner.db.get_wallet_vtxos(&htlcs.vtxo_ids).await
+					.context("failed to load htlc vtxos").retry()?
+					.into_iter()
+					.filter(|v| v.state.kind() != VtxoStateKind::Spent)
+					.map(|v| v.id())
+					.collect::<Vec<_>>();
+				if !live_ids.is_empty() {
+					let htlc_vtxos = wallet.inner.db.get_full_vtxos(&live_ids).await
+						.context("failed to hydrate htlc vtxos").retry()?;
+					wallet.register_vtxo_transactions_with_server(&htlc_vtxos).await
+						.context("failed to register lightning-send htlc vtxo transactions with server")
+						.retry()?;
+				}
 				revoke_lightning_send_htlcs(wallet, &self, htlcs, revocation).await?;
 				return Ok(Advance::Done);
 			},
@@ -276,7 +292,17 @@ impl WalletAction for LightningSend {
 				Advance::Next(LightningSend { progress, ..self })
 			},
 			Progress::RevocationStuck { htlcs, .. } => {
-				if self.allow_exit_of_htlcs && or_retry!(self, self.is_htlc_near_expiry(wallet).await) {
+				let paid_out = match wallet.finish_paid_out_lightning_send(htlcs).await {
+					Ok(paid) => paid,
+					Err(e) => {
+						warn!("Could not check lightning send {} for expiry payout before exit check: {:#}",
+							self.invoice.payment_hash(), e);
+						false
+					},
+				};
+				if paid_out {
+					Advance::Done
+				} else if self.allow_exit_of_htlcs && or_retry!(self, self.is_htlc_near_expiry(wallet).await) {
 					or_retry!(self, exit_lightning_send_htlcs(wallet, &self, htlcs).await);
 					Advance::Done
 				} else {
@@ -317,7 +343,17 @@ impl WalletAction for LightningSend {
 				Advance::Next(LightningSend { progress, ..self })
 			},
 			Progress::RevocationStuck { htlcs, .. } => {
-				if self.allow_exit_of_htlcs && or_retry!(self, self.is_htlc_near_expiry(wallet).await) {
+				let paid_out = match wallet.finish_paid_out_lightning_send(htlcs).await {
+					Ok(paid) => paid,
+					Err(e) => {
+						warn!("Could not check lightning send {} for expiry payout before exit check: {:#}",
+							self.invoice.payment_hash(), e);
+						false
+					},
+				};
+				if paid_out {
+					Advance::Done
+				} else if self.allow_exit_of_htlcs && or_retry!(self, self.is_htlc_near_expiry(wallet).await) {
 					or_retry!(self, exit_lightning_send_htlcs(wallet, &self, htlcs).await);
 					Advance::Failed(error.context("Server refused to revoke HTLCs, exiting"))
 				} else {
@@ -390,9 +426,6 @@ pub(crate) async fn start_lightning_send(
 	original_payment_method: PaymentMethod,
 	retry_for: Option<Duration>,
 ) -> anyhow::Result<LightningSend> {
-	let (_, ark_info) = wallet.require_server().await?;
-	let tip = wallet.inner.chain.tip().await?;
-
 	let properties = wallet.inner.db.read_properties().await?.context("Missing config")?;
 	invoice.check_signature().context("invoice has bad signature")?;
 
@@ -407,6 +440,9 @@ pub(crate) async fn start_lightning_send(
 	if payment_amount == Amount::ZERO {
 		bail!("Cannot pay invoice for 0 sats (0 sat invoices are not any-amount invoices)");
 	}
+
+	let (_, ark_info) = wallet.require_server().await?;
+	let tip = wallet.inner.chain.tip().await?;
 
 	let (inputs, fee) = wallet.select_any_vtxos_to_cover_with_fee(
 		payment_amount,
@@ -436,6 +472,7 @@ pub(crate) async fn start_lightning_send(
 		movement_id: None,
 		revocation_key: revocation_keypair.public_key(),
 		retry_for,
+		intent_nonce: wallet.expiry_payouts().await.then(rand::random),
 		allow_exit_of_htlcs: false,
 		progress: Progress::Start,
 	})
@@ -533,9 +570,17 @@ async fn request_lightning_send_htlcs(
 	if !unregistered_ids.is_empty() {
 		let unregistered_inputs = full_inputs.iter()
 			.filter(|v| unregistered_ids.contains(&v.id()));
-		wallet.register_vtxo_transactions_with_server(unregistered_inputs).await
-			.context("failed to register lightning-send input vtxo transactions with server")
-			.retry()?;
+		if let Err(e) = wallet.register_vtxo_transactions_with_server(unregistered_inputs).await {
+			if !crate::expiry_payout::is_decided_for_payout(&e) {
+				return Err(AdvanceError::Retry(e.context(
+					"failed to register lightning-send input vtxo transactions with server",
+				)));
+			}
+			// A previous co-sign may have committed while its reply was lost.
+			// Let the idempotent co-sign distinguish that replay from a new spend
+			// of an input already decided for payout.
+			info!("Lightning-send input registration was refused by a payout decision; reconciling co-sign");
+		}
 	}
 
 	let mut input_keypairs = Vec::with_capacity(full_inputs.len());
@@ -567,9 +612,10 @@ async fn request_lightning_send_htlcs(
 		.generate_user_nonces(&input_keypairs)
 		.context("invalid nb of keypairs").abort()?;
 
-	let cosign_request = protos::LightningPayHtlcCosignRequest {
+	let mut cosign_request = protos::LightningPayHtlcCosignRequest {
 		parts: protos::ArkoorPackageCosignRequest::from(builder.cosign_request()).parts,
 	};
+	wallet.bind_output_mailboxes(&mut cosign_request.parts, None).await.retry()?;
 	let response = srv.client.request_lightning_pay_htlc_cosign(cosign_request).await
 		.retry_unless_rejected()?.into_inner();
 
@@ -605,9 +651,16 @@ async fn request_lightning_send_htlcs(
 		change.validate(&tx).context("invalid lightning change vtxo").retry()?;
 	}
 
-	wallet.register_vtxo_transactions_with_server(&vtxos).await
-		.context("failed to register lightning-send output vtxo transactions with server")
-		.retry()?;
+	if let Err(e) = wallet.register_vtxo_transactions_with_server(&vtxos).await {
+		if crate::expiry_payout::is_decided_for_payout(&e) {
+			warn!("Lightning-send output registration was refused by a payout decision; \
+				advancing to HtlcReceived: {:#}", e);
+		} else {
+			return Err(AdvanceError::Retry(e.context(
+				"failed to register lightning-send output vtxo transactions with server",
+			)));
+		}
+	}
 
 	wallet.store_locked_vtxos(
 		&htlc_vtxos,
@@ -645,14 +698,18 @@ async fn initiate_lightning_send_payment(
 ) -> Result<(), AdvanceError> {
 	let (mut srv, _) = wallet.require_server().await.retry()?;
 
-	let req = protos::InitiateLightningPaymentRequest {
+	let mut req = protos::InitiateLightningPaymentRequest {
 		invoice: send.invoice.to_string(),
 		htlc_vtxo_ids: htlcs.vtxo_ids.iter().map(|v| v.to_bytes().to_vec()).collect(),
 		payment_amount_sat: send.payment_amount.to_sat(),
 		mailbox_id: Some(htlcs.mailbox_id.serialize()),
 		// The server caps it to its own maximum.
 		retry_for_secs: send.retry_for.map(|d| d.as_secs().try_into().unwrap_or(u32::MAX)),
+		..Default::default()
 	};
+	if srv.expiry_payouts().await {
+		wallet.sign_lightning_payment(send, htlcs, &mut req).await.retry()?;
+	}
 	// A rejection aborts: `abort` then revokes the HTLCs.
 	srv.client.initiate_lightning_payment(req).await.retry_unless_rejected()?;
 
@@ -665,6 +722,7 @@ async fn initiate_lightning_send_payment(
 async fn check_lightning_send_payment_status(
 	wallet: &Wallet,
 	send: &LightningSend,
+	htlcs: &Htlcs,
 ) -> anyhow::Result<PaymentStatus> {
 	let (mut srv, _) = wallet.require_server().await?;
 	let payment_hash = send.invoice.payment_hash();
@@ -673,10 +731,14 @@ async fn check_lightning_send_payment_status(
 	let expired = tip > send.htlc_expiry;
 	let pending_status = if expired { PaymentStatus::Failed } else { PaymentStatus::Pending };
 
-	let req = protos::CheckLightningPaymentRequest {
+	let mut req = protos::CheckLightningPaymentRequest {
 		hash: payment_hash.to_vec(),
 		wait: false,
+		..Default::default()
 	};
+	if srv.expiry_payouts().await {
+		req.htlc_vtxo_ids = htlcs.vtxo_ids.iter().map(|id| id.to_bytes().to_vec()).collect();
+	}
 	// NB: don't early-return on transport errors; collapse to
 	// expired-or-pending so the executor can revoke when appropriate.
 	let response = srv.client.check_lightning_payment(req).await
@@ -762,7 +824,23 @@ async fn revoke_lightning_send_htlcs(
 	debug!("Revoking {} HTLC vtxos for payment {} (expiry: {})",
 		htlcs.vtxo_ids.len(), send.invoice.payment_hash(), send.htlc_expiry);
 
-	let htlc_vtxos = wallet.inner.db.get_full_vtxos(&htlcs.vtxo_ids).await
+	let live_ids = wallet.inner.db.get_wallet_vtxos(&htlcs.vtxo_ids).await
+		.context("failed to load htlc vtxos").retry()?
+		.into_iter()
+		.filter(|v| v.state.kind() != VtxoStateKind::Spent)
+		.map(|v| v.id())
+		.collect::<Vec<_>>();
+	if live_ids.is_empty() {
+		wallet.inner.movements.finish_movement_with_update(
+			htlcs.movement_id,
+			MovementStatus::Failed,
+			MovementUpdate::new()
+				.effective_balance(SignedAmount::ZERO)
+				.fee(Amount::ZERO),
+		).await.context("failed to update movement").retry()?;
+		return Ok(());
+	}
+	let htlc_vtxos = wallet.inner.db.get_full_vtxos(&live_ids).await
 		.context("failed to hydrate htlc vtxos").retry()?;
 	let mut htlc_keypairs = Vec::with_capacity(htlc_vtxos.len());
 	for vtxo in &htlc_vtxos {
@@ -778,7 +856,8 @@ async fn revoke_lightning_send_htlcs(
 		.generate_user_nonces(&htlc_keypairs)
 		.context("failed to generate user nonces").abort()?;
 
-	let cosign_request = protos::ArkoorPackageCosignRequest::from(builder.cosign_request());
+	let mut cosign_request = protos::ArkoorPackageCosignRequest::from(builder.cosign_request());
+	wallet.bind_output_mailboxes(&mut cosign_request.parts, None).await.retry()?;
 	let response = srv.client
 		.request_lightning_pay_htlc_revocation(cosign_request).await
 		.retry_unless_rejected()?.into_inner();
@@ -799,15 +878,16 @@ async fn revoke_lightning_send_htlcs(
 		warn!("failed to register lightning-send revocation vtxo transactions with server: {:#}", e);
 	}
 
+	let expected = htlc_vtxos.iter().map(|v| v.amount()).sum::<Amount>();
 	let revoked = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
-	let effective = match (send.total_amount().to_signed(), revoked.to_signed()) {
-		(Ok(send), Ok(revoked)) => revoked - send,
+	let effective = match (expected.to_signed(), revoked.to_signed()) {
+		(Ok(expected), Ok(revoked)) => revoked - expected,
 		_ => abort!("invalid send/revoked amounts"),
 	};
 	if effective != SignedAmount::ZERO {
 		warn!(
-			"Movement {} should have fee of zero, but got {}: total = {}, revoked = {}",
-			htlcs.movement_id, effective, send.total_amount(), revoked,
+			"Movement {} should have fee of zero, but got {}: expected = {}, revoked = {}",
+			htlcs.movement_id, effective, expected, revoked,
 		);
 	}
 	wallet.inner.movements.finish_movement_with_update(
@@ -837,27 +917,30 @@ pub(crate) async fn exit_lightning_send_htlcs(
 
 	let vtxos = wallet.inner.db.get_wallet_vtxos(&htlcs.vtxo_ids).await
 		.context("failed to load htlc vtxos").retry()?
-		.into_iter().map(|v| v.vtxo).collect::<Vec<_>>();
+		.into_iter()
+		.filter(|v| v.state.kind() != VtxoStateKind::Spent)
+		.map(|v| v.vtxo)
+		.collect::<Vec<_>>();
+
+	if vtxos.is_empty() {
+		wallet.inner.movements.finish_movement_with_update(
+			htlcs.movement_id,
+			MovementStatus::Failed,
+			MovementUpdate::new()
+				.effective_balance(SignedAmount::ZERO)
+				.fee(Amount::ZERO),
+		).await.retry()?;
+		return Ok(());
+	}
 
 	wallet.inner.exit.start_exit_for_vtxos(&vtxos).await.retry()?;
 
-	let exited = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
-	let effective = match (send.total_amount().to_signed(), exited.to_signed()) {
-		(Ok(send), Ok(exited)) => exited - send,
-		_ => abort!("invalid send/revoked amounts"),
-	};
-	if effective != SignedAmount::ZERO {
-		warn!(
-			"Movement {} should have fee of zero, but got {}: total = {}, exited = {}",
-			htlcs.movement_id, effective, send.total_amount(), exited,
-		);
-	}
 	wallet.inner.movements.finish_movement_with_update(
 		htlcs.movement_id,
 		MovementStatus::Failed,
 		MovementUpdate::new()
-			.effective_balance(effective)
-			.fee(effective.unsigned_abs())
+			.effective_balance(SignedAmount::ZERO)
+			.fee(Amount::ZERO)
 			.exited_vtxos(&vtxos),
 	).await.retry()?;
 
@@ -932,6 +1015,7 @@ mod test {
 			movement_id: None,
 			revocation_key: key,
 			retry_for: None,
+			intent_nonce: None,
 			progress: Progress::Start,
 			allow_exit_of_htlcs: false,
 		};

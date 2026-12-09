@@ -13,6 +13,10 @@ data_dir = "./bark-server"
 # The bitcoin network this server runs on
 network = "regtest"
 
+# Pay each VTXO of an expired tree to the owner mailbox it records.
+# The mode is fixed when the database is created.
+expiry_payouts = false
+
 # The lifetime of VTXOs in blocks
 vtxo_lifetime = 4320
 
@@ -218,6 +222,8 @@ htlc_expiry_delta = 40
 # When granting an HTLC-send VTXO, the Server doesn't know the lightning
 # route yet, so it needs this config to be sufficiently high to account
 # for the worst routing scenario.
+# In expiry_payouts mode on mainnet, set this to 288 (~2 days) to bound
+# worst-case HTLC hold delays on shared-round expiry payouts.
 htlc_send_expiry_delta = 1008
 
 # Maximum CLTV delta server will allow clients to request an
@@ -344,6 +350,15 @@ ppm_expiry_table = [
     { expiry_blocks_threshold = 199, ppm = 4000 },  # 198 < exp <= 2160: 4,000 ppm (0.4%)
     { expiry_blocks_threshold = 2161, ppm = 8000 }, # 2160 < exp: 8,000 ppm (0.8%)
 ]
+
+# Expiry payout fee, only with expiry_payouts = true. Wallets multiply
+# weight_vb by a feerate to estimate the payout fee. The watchman charges each
+# owner of an expired tree watchman.expiry_payout_weight_vb of watchmand.toml
+# at its regular feerate, so keep both equal. Without this section the server
+# publishes 200.
+#
+# [fees.expiry_payout]
+# weight_vb = 200
 
 #############
 # VTXO POOL #

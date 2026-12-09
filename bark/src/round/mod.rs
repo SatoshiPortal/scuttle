@@ -33,7 +33,7 @@ use ark::fees::FeeValidationError;
 use ark::forfeit::HashLockedForfeitBundle;
 use ark::musig::{self, PublicNonce, SecretNonce};
 use ark::rounds::{RoundAttempt, RoundEvent, RoundFinished, RoundSeq, ROUND_TX_VTXO_TREE_VOUT};
-use ark::tree::signed::{LeafVtxoCosignContext, UnlockHash, VtxoTreeSpec};
+use ark::tree::signed::{LeafVtxoCosignContext, UnlockHash, UnlockPreimage, VtxoTreeSpec};
 use bitcoin_ext::{BlockDelta, BlockHeight, TxStatus};
 use server_rpc::{
 	protos, ServerConnection, TryFromBytes, MAX_NB_FORFEIT_NONCE_IDS,
@@ -618,6 +618,22 @@ impl RoundState {
 	/// Use [StoredRoundState::sync], which stores the state after every
 	/// [SyncStep::Checkpoint].
 	async fn sync_step(&mut self, wallet: &Wallet) -> anyhow::Result<SyncStep> {
+		// A server in expiry payout mode cancels a participation when it
+		// pays out one of its inputs, and accepts no forfeit for it. Once our
+		// forfeits may have gone out, the server can claim our inputs with
+		// them, so from then on the round is never canceled on the server's
+		// word: like a round reported not found, it waits for the release.
+		let awaits_forfeit = !self.sent_forfeit_sigs && match self.flow {
+			RoundFlowState::NonInteractivePending { .. } => true,
+			RoundFlowState::Finished { .. } => !self.done,
+			_ => false,
+		};
+		if awaits_forfeit && wallet.has_expiry_payout_input(&self.participation).await? {
+			info!("Server pays out an input of this round at its expiry, canceling the round");
+			self.flow = RoundFlowState::Canceled;
+			return Ok(SyncStep::Checkpoint);
+		}
+
 		match self.flow {
 			RoundFlowState::Finished { ref funding_tx, .. } if self.done => {
 				Ok(SyncStep::Done(RoundStatus::Confirmed {
@@ -793,6 +809,21 @@ impl RoundState {
 				// with the preimage it reveals. So the forfeits only go out
 				// once the cosigned VTXOs are stored.
 				if !self.sent_forfeit_sigs {
+					// The round is not canceled for an expiry payout once the
+					// forfeits may have gone out, so ask about our inputs right
+					// before they do, not only what an earlier sync learned.
+					let input_ids = self.participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+					if wallet.check_expiry_payout(&input_ids).await? {
+						info!("Server pays out an input of this round at its expiry, canceling the round");
+						self.flow = RoundFlowState::Canceled;
+						return Ok(SyncStep::Checkpoint);
+					}
+				}
+
+				ensure!(!self.new_vtxos.is_empty() && self.new_vtxos.len() == self.participation.outputs.len(),
+					"stored round does not contain all requested outputs");
+
+				if !self.sent_forfeit_sigs {
 					hark_cosign_leaves(
 						wallet, &self.participation, &mut self.new_vtxos, &funding_tx,
 					).await.context("error preparing to forfeit VTXOs after round")?;
@@ -820,11 +851,17 @@ impl RoundState {
 		forfeits: &[HashLockedForfeitBundle],
 	) -> anyhow::Result<RoundStatus> {
 		let RoundFlowState::Finished { ref funding_tx, unlock_hash } = self.flow else {
-			bail!("can only forfeit for a finished round");
+			bail!("can only forfeit for an issued round");
 		};
-
-		hark_send_forfeits(wallet, forfeits, &mut self.new_vtxos, funding_tx, unlock_hash).await
-			.context("error after having signed and sent forfeit signatures to server")?;
+		let (mut srv, _) = wallet.require_server().await?;
+		let preimage: UnlockPreimage = srv.client.forfeit_vtxos(protos::ForfeitVtxosRequest {
+			forfeit_bundles: forfeits.iter().map(|b| b.serialize()).collect(),
+		}).await.context("forfeit vtxos call failed")?
+			.into_inner().unlock_preimage.as_slice().try_into().context("invalid preimage length")?;
+		ensure!(UnlockHash::hash(&preimage) == unlock_hash, "incorrect preimage for round {}", unlock_hash);
+		unlock_round_outputs(&mut self.new_vtxos, funding_tx, preimage)?;
+		wallet.register_vtxo_transactions_with_server(&self.new_vtxos).await
+			.context("couldn't register output vtxo transactions with server")?;
 
 		persist_round_success(
 			wallet,
@@ -1253,47 +1290,14 @@ async fn hark_forfeit_bundles(
 	Ok(forfeit_bundles)
 }
 
-/// Send the forfeits of our inputs to the server in return for the unlock
-/// preimage, and complete our new VTXOs with it
-///
-/// This is the last step of the hArk VTXO swap protocol. The leaves of the
-/// `output_vtxos` must have been cosigned by [hark_cosign_leaves].
-///
-/// NB the server allows the forfeits to be sent multiple times, so if this
-/// function fails, it's safe to sign new forfeits and call it again
-async fn hark_send_forfeits(
-	wallet: &Wallet,
-	forfeit_bundles: &[HashLockedForfeitBundle],
-	output_vtxos: &mut [Vtxo<Full>],
-	funding_tx: &Transaction,
-	unlock_hash: UnlockHash,
-) -> anyhow::Result<()> {
-	let (mut srv, _) = wallet.require_server().await?;
-
-	let preimage = srv.client.forfeit_vtxos(protos::ForfeitVtxosRequest {
-		forfeit_bundles: forfeit_bundles.iter().map(|b| b.serialize()).collect(),
-	}).await
-		.context("forfeit vtxos call failed")?
-		.into_inner().unlock_preimage.as_slice().try_into()
-		.context("invalid preimage length")?;
-
-	for vtxo in output_vtxos.iter_mut() {
-		if !vtxo.provide_unlock_preimage(preimage) {
-			bail!("invalid preimage for vtxo {} with supposed unlock hash {}",
-				vtxo.id(), unlock_hash,
-			);
-		}
-
-		// then validate the vtxo works
-		vtxo.validate(&funding_tx).with_context(|| format!(
+fn unlock_round_outputs(outputs: &mut [Vtxo<Full>], funding_tx: &Transaction, preimage: UnlockPreimage) -> anyhow::Result<()> {
+	ensure!(!outputs.is_empty(), "missing round outputs");
+	for vtxo in outputs {
+		ensure!(vtxo.provide_unlock_preimage(preimage), "invalid preimage for VTXO {}", vtxo.id());
+		vtxo.validate(funding_tx).with_context(|| format!(
 			"new VTXO {} does not pass validation after hArk forfeit protocol", vtxo.id(),
 		))?;
 	}
-
-	// then register the output vtxos with the server
-	wallet.register_vtxo_transactions_with_server(output_vtxos).await
-		.context("couldn't register output vtxo transactions with server")?;
-
 	Ok(())
 }
 
@@ -1532,17 +1536,6 @@ async fn progress_delegated(
 	if status == protos::RoundParticipationStatus::RoundPartPending {
 		trace!("Hark round still pending");
 		return Ok(HarkProgressResult::RoundPending);
-	}
-
-	// Since we got here, we clearly don't think we're finished.
-	// So even if the server thinks we did the dance before, we need the
-	// cosignature on the leaf tx so we need to do the dance again.
-	// "Guilty feet have got no rhythm."
-	if status == protos::RoundParticipationStatus::RoundPartReleased {
-		let preimage = resp.unlock_preimage.as_ref().map(|p| p.as_hex());
-		warn!("Server says preimage was already released for hArk participation \
-			with unlock hash {}. Supposed preimage: {:?}", unlock_hash, preimage,
-		);
 	}
 
 	let funding_tx_bytes = resp.round_funding_tx
@@ -1855,7 +1848,7 @@ async fn persist_round_success(
 	let input_ids = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
 	let spent_result = wallet.inner.db.steal_lock_to_spent(&input_ids).await
 		.context("failed to mark input VTXOs as spent");
-	let store_result = wallet.store_spendable_vtxos(new_vtxos).await
+	let store_result = wallet.store_round_outputs(new_vtxos).await
 		.context("failed to store new VTXOs");
 	let update_result = if let Some(mid) = movement_id {
 		wallet.inner.movements.finish_movement_with_update(
@@ -1872,6 +1865,7 @@ async fn persist_round_success(
 	store_result?;
 	spent_result?;
 	update_result?;
+	wallet.release_round_outputs(new_vtxos).await;
 
 	Ok(())
 }
@@ -2069,6 +2063,7 @@ impl Wallet {
 		movement_kind: Option<RoundMovement>,
 	) -> anyhow::Result<StoredRoundState> {
 		check_nb_inputs(&participation)?;
+		self.check_round_output_keys(&participation).await?;
 		let input_ids = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
 
 		// The inputs are only locked at attempt start; here they must just
@@ -2126,6 +2121,7 @@ impl Wallet {
 		scheduled_height: Option<BlockHeight>,
 	) -> anyhow::Result<StoredRoundState<Unlocked>> {
 		check_nb_inputs(&participation)?;
+		self.check_round_output_keys(&participation).await?;
 		// The inputs are only locked once an attempt starts, so like an
 		// interactive registration this one just needs them spendable.
 		// Pending participations over the same inputs stand: the server drops
@@ -2852,7 +2848,7 @@ mod test {
 
 	use ark::VtxoPolicy;
 	use ark::arkoor::ArkoorPackageBuilder;
-	use ark::tree::signed::{HashlockVersion, UnlockPreimage, VtxoLeafSpec};
+	use ark::tree::signed::{HashlockVersion, VtxoLeafSpec};
 
 	fn pubkey() -> bitcoin::secp256k1::PublicKey {
 		let secp = Secp256k1::new();

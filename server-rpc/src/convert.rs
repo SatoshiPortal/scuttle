@@ -357,6 +357,7 @@ impl From<ark::fees::FeeSchedule> for protos::FeeSchedule {
 			refresh: Some(v.refresh.into()),
 			lightning_receive: Some(v.lightning_receive.into()),
 			lightning_send: Some(v.lightning_send.into()),
+			expiry_payout: v.expiry_payout.map(|f| protos::ExpiryPayoutFees { weight_vb: f.weight_vb }),
 		}
 	}
 }
@@ -370,6 +371,7 @@ impl TryFrom<protos::FeeSchedule> for ark::fees::FeeSchedule {
 			refresh: v.refresh.ok_or("missing refresh fees")?.into(),
 			lightning_receive: v.lightning_receive.ok_or("missing lightning receive fees")?.into(),
 			lightning_send: v.lightning_send.ok_or("missing lightning send fees")?.into(),
+			expiry_payout: v.expiry_payout.map(|f| ark::fees::ExpiryPayoutFees { weight_vb: f.weight_vb }),
 		})
 	}
 }
@@ -537,6 +539,7 @@ impl From<ArkoorDestination> for protos::ArkoorDestination {
 		Self {
 			total_amount: v.total_amount.to_sat(),
 			policy: v.policy.serialize(),
+			blinded_mailbox_id: Vec::new(),
 		}
 	}
 }

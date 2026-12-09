@@ -237,6 +237,10 @@ mod defaults {
 pub struct Config {
 	pub data_dir: PathBuf,
 	pub network: bitcoin::Network,
+	/// Pay each VTXO of an expired tree to the owner mailbox it records.
+	/// The mode is fixed when the database is created.
+	#[serde(default)]
+	pub expiry_payouts: bool,
 	/// The number of blocks after which a VTXO expires, by default 6*24*30 so that
 	/// a VTXO can live for up to 30 days.
 	pub vtxo_lifetime: BlockDelta,
@@ -691,6 +695,12 @@ impl Config {
 			);
 		}
 
+		// Wallets read the expiry payout fee to estimate what a server in
+		// expiry payout mode charges. Another server must not publish one.
+		if self.fees.expiry_payout.is_some() && !self.expiry_payouts {
+			bail!("Invalid configuration: fees.expiry_payout requires expiry_payouts");
+		}
+
 		// At 0 the wallet trusts every unconfirmed tx, including deposits
 		// from third parties, so coin selection would spend outputs that
 		// a double-spend can still invalidate.
@@ -802,7 +812,9 @@ pub mod watchmand {
 
 		pub bitcoind: Bitcoind,
 
-		pub sweep_address: Option<Address<NetworkUnchecked>>, // no default
+		pub sweep_address: Option<Address<NetworkUnchecked>>,
+		/// The operator's public ranged receive descriptor. Its xpub is redacted in logs.
+		pub sweep_descriptor: Option<Secret<String>>,
 
 		/// Path to a bitcoin address blocklist file
 		///
@@ -1160,6 +1172,19 @@ mod test {
 
 		cfg.offboard_check_interval = Duration::from_secs(31);
 		cfg.validate().expect_err("Invalid because sessions would outlive their timeout");
+	}
+
+	#[test]
+	fn validate_expiry_payout_fee_requires_expiry_payouts() {
+		let mut cfg = Config::load(DEFAULT_CAPTAIND_CONFIG_PATH).unwrap();
+		cfg.bitcoind.cookie = Some(".cookie".into());
+		cfg.fees.expiry_payout = Some(ark::fees::ExpiryPayoutFees { weight_vb: 100 });
+
+		let err = cfg.validate().expect_err("an expiry payout fee without expiry payouts is invalid");
+		assert!(err.to_string().contains("fees.expiry_payout"), "{}", err);
+
+		cfg.expiry_payouts = true;
+		cfg.validate().expect("an expiry payout fee in expiry payout mode is valid");
 	}
 
 	#[test]

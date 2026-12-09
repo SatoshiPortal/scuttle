@@ -46,6 +46,13 @@ message CosignBoardRequest {
 	bytes unsigned_funding_tx = 2;
 	bytes user_pub_nonce = 3;
 	bytes user_partial_sig = 4;
+	// A payout server binds the owner before returning the exit signature.
+	PayoutOwner payout_owner = 1000;
+}
+
+message PayoutOwner {
+	bytes blinded_mailbox_id = 1;
+	bytes register_attestation = 2;
 }
 
 message CosignBoardResponse {

@@ -275,6 +275,7 @@ pub enum VtxoLockHolder {
 	Action { id: String },
 	/// A pre-action subsystem, keyed by its movement.
 	Movement { id: u32 },
+	RoundPayoutCheck,
 }
 
 impl From<&bark::vtxo::VtxoLockHolder> for VtxoLockHolder {
@@ -282,6 +283,7 @@ impl From<&bark::vtxo::VtxoLockHolder> for VtxoLockHolder {
 		match h {
 			bark::vtxo::VtxoLockHolder::Action { id } => Self::Action { id: id.clone() },
 			bark::vtxo::VtxoLockHolder::Movement { id } => Self::Movement { id: id.0 },
+			bark::vtxo::VtxoLockHolder::RoundPayoutCheck => Self::RoundPayoutCheck,
 		}
 	}
 }
@@ -293,6 +295,7 @@ impl From<VtxoLockHolder> for bark::vtxo::VtxoLockHolder {
 			VtxoLockHolder::Movement { id } => Self::Movement {
 				id: bark::movement::MovementId::new(id),
 			},
+			VtxoLockHolder::RoundPayoutCheck => Self::RoundPayoutCheck,
 		}
 	}
 }
@@ -1125,6 +1128,9 @@ pub struct FeeSchedule {
 	pub refresh: RefreshFees,
 	pub lightning_receive: LightningReceiveFees,
 	pub lightning_send: LightningSendFees,
+	#[cfg_attr(feature = "wasm-web", tsify(optional))]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	pub expiry_payout_weight_vb: Option<u64>,
 }
 
 impl From<&ark::fees::FeeSchedule> for FeeSchedule {
@@ -1161,6 +1167,7 @@ impl From<&ark::fees::FeeSchedule> for FeeSchedule {
 				base_fee_sats: f.lightning_send.base_fee.to_sat(),
 				ppm_expiry_table: table(&f.lightning_send.ppm_expiry_table),
 			},
+			expiry_payout_weight_vb: f.expiry_payout.as_ref().map(|f| f.weight_vb),
 		}
 	}
 }
@@ -3474,6 +3481,7 @@ mod tests {
 		use bitcoin::Amount;
 
 		let upstream = af::FeeSchedule {
+			expiry_payout: Some(af::ExpiryPayoutFees { weight_vb: 200 }),
 			board: af::BoardFees {
 				min_fee: Amount::from_sat(100),
 				base_fee: Amount::from_sat(10),
@@ -3512,6 +3520,7 @@ mod tests {
 		};
 
 		let ffi: FeeSchedule = (&upstream).into();
+		assert_eq!(ffi.expiry_payout_weight_vb, Some(200));
 		assert_eq!(ffi.board.min_fee_sats, 100);
 		assert_eq!(ffi.board.ppm, 4000);
 		assert_eq!(ffi.offboard.fixed_additional_vb, 110);

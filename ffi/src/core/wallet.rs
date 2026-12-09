@@ -119,6 +119,7 @@ fn describe_state(state: &types::VtxoState) -> String {
 		types::VtxoState::Spendable => "spendable".to_owned(),
 		types::VtxoState::Locked { holder: None } => "locked by an unnamed holder".to_owned(),
 		types::VtxoState::Locked { holder: Some(h) } => match h {
+			types::VtxoLockHolder::RoundPayoutCheck => "awaiting round payout ownership".to_owned(),
 			types::VtxoLockHolder::Action { id } => format!("locked by action {}", id),
 			types::VtxoLockHolder::Movement { id } => format!("locked by movement {}", id),
 		},
