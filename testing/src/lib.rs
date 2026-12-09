@@ -11,7 +11,6 @@ pub mod constants;
 pub mod daemon;
 pub mod lightning;
 pub mod lock_manager;
-pub mod payout_wallet;
 pub mod ports;
 pub mod util;
 pub mod bark;
@@ -19,8 +18,10 @@ pub mod bark_client;
 pub mod barkd_helpers;
 pub mod postgres;
 pub mod exit;
+pub mod payout_wallet;
 pub mod control_server;
 pub mod refresh_schedule;
+pub mod pos;
 
 pub use context::TestContext;
 pub use daemon::{Daemon, DaemonHelper};
