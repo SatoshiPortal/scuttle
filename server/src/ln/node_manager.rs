@@ -235,7 +235,7 @@ impl LightningManager {
 
 		debug!("Sending payment to CLN for invoice: {}", invoice);
 
-		if let Err(e) = self.start_payment(
+		self.start_payment(
 			Box::new(invoice.clone()),
 			payment_amount,
 			max_routing_fee,
@@ -245,20 +245,9 @@ impl LightningManager {
 			user_fee,
 			attempt_block_height,
 			retry_for,
-		).await {
-			// The attempt is already recorded as failed and the client sees the
-			// failure via CheckLightningPayment. Benign races (someone else paid
-			// or canceled the invoice first) surface as PayInvoiceRace and
-			// deserve a warn; anything else is a genuine server fault.
-			if e.downcast_ref::<PayInvoiceRace>().is_some() {
-				warn!("Bolt11 payment attempt superseded for invoice: {:#}", e);
-			} else {
-				error!("Error sending bolt11 payment for invoice: {:#}", e);
-			}
-		} else {
-			debug!("Bolt11 invoice sent for payment");
-		}
+		).await?;
 
+		debug!("Bolt11 invoice sent for payment");
 		Ok(())
 	}
 
@@ -318,7 +307,7 @@ impl LightningManager {
 			// htlc-send expiry leaves us with.
 			let max_cltv_expiry_delta = htlc_send_expiry_height
 				.checked_blocks_since(BlockHeight::new(tip) + self.htlc_expiry_delta)
-				.context("HTLC expiry height is too soon to perform a lightning payment")?;
+				.badarg("HTLC expiry height is too soon to perform a lightning payment")?;
 			let max_cltv_expiry_delta = BlockDelta::try_from(max_cltv_expiry_delta)
 				.unwrap_or(BlockDelta::MAX);
 
@@ -398,7 +387,14 @@ impl LightningManager {
 				} else {
 					payment_handler.fail_payment_attempt(&payment_attempt, Some(&e.to_string())).await?;
 				}
-				return Err(e);
+				// The attempt is already recorded as failed and the client sees
+				// the failure via CheckLightningPayment.
+				if e.downcast_ref::<PayInvoiceRace>().is_some() {
+					warn!("Bolt11 payment attempt superseded for invoice: {:#}", e);
+				} else {
+					error!("Error sending bolt11 payment for invoice: {:#}", e);
+				}
+				return Ok(());
 			}
 
 			return Ok(());
