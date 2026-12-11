@@ -643,12 +643,14 @@ impl ClnHoldProcess {
 		reason: &str,
 	) -> anyhow::Result<()> {
 		let hash = PaymentHash::from(*payment_hash);
-		// In expiry payout mode a grant fulfilled off-chain or on-chain, or a granted
-		// receive whose preimage is stored, is owed to the receiver: canceling the hold
-		// invoice would refund its payer as well.
+		// In expiry payout mode a receive with a grant fulfilled off-chain or on-chain is owed
+		// to the receiver, and so is an external receive with granted HTLCs and a stored
+		// preimage: canceling its hold invoice would refund the payer as well. Once the
+		// Lightning node has cancelled that invoice itself, only the subscription is canceled.
+		// An intra-Ark receive is guarded where the subscription is canceled, below.
+		let mut node_cancelled = false;
 		if self.db.expiry_payouts() {
-			let granted = htlc_subscription.status == LightningHtlcSubscriptionStatus::HtlcsReady;
-			let owed = self.db.read(async |t| {
+			let (fulfilled, external_settled) = self.db.read(async |t| {
 				let fulfilled = t.query_opt("
 					SELECT 1 FROM vtxo v
 					JOIN htlc_vtxo h ON h.id = v.id
@@ -657,14 +659,30 @@ impl ClnHoldProcess {
 						AND (h.offchain_resolution = 'fulfilled' OR h.chain_resolution = 'fulfilled')
 					LIMIT 1
 				", &[&htlc_subscription.id]).await?.is_some();
-				Ok(fulfilled || (granted && t.get_htlc_settlement_by_payment_hash(hash).await?.is_some()))
+				let external_settled = htlc_subscription.status == LightningHtlcSubscriptionStatus::HtlcsReady
+					&& t.get_lightning_payment_attempt_by_subscription_id(htlc_subscription.id).await?.is_none()
+					&& t.get_htlc_settlement_by_payment_hash(hash).await?.is_some();
+				Ok((fulfilled, external_settled))
 			}).await?;
-			ensure!(!owed, "receive grant was fulfilled or its preimage is stored, refusing to cancel");
+			ensure!(!fulfilled, "receive grant was already fulfilled, refusing to cancel");
+			if external_settled {
+				let invoices = hold_client.list(hold::ListRequest {
+					constraint: Some(hold::list_request::Constraint::PaymentHash(
+						payment_hash.to_byte_array().to_vec(),
+					)),
+				}).await?.into_inner().invoices;
+				node_cancelled = !invoices.is_empty()
+					&& invoices.iter().all(|i| i.state == InvoiceState::Cancelled as i32);
+				ensure!(node_cancelled,
+					"external receive has a stored preimage and its hold invoice is not cancelled, refusing to cancel");
+			}
 		}
 
-		hold_client.cancel(hold::CancelRequest {
-			payment_hash: payment_hash.to_byte_array().to_vec(),
-		}).await?;
+		if !node_cancelled {
+			hold_client.cancel(hold::CancelRequest {
+				payment_hash: payment_hash.to_byte_array().to_vec(),
+			}).await?;
+		}
 
 		slog!(LightningReceiveCanceled,
 			payment_hash: htlc_subscription.payment_hash,
