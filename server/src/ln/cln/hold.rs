@@ -279,6 +279,9 @@ impl ClnHoldProcess {
 				&htlc_subscription,
 				reason,
 			).await {
+				if !self.db.expiry_payouts() {
+					return Err(e);
+				}
 				error!(
 					payment_hash = %htlc_subscription.payment_hash,
 					subscription_id = htlc_subscription.id,
