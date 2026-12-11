@@ -918,9 +918,11 @@ pub(crate) async fn exit_lightning_send_htlcs(
 	let payment_hash = send.invoice.payment_hash();
 	warn!("HTLC VTXOs for payment {} are near expiry, marking to exit", payment_hash);
 
-	let vtxos = wallet.inner.db.get_wallet_vtxos(&htlcs.vtxo_ids).await
-		.context("failed to load htlc vtxos").retry()?
-		.into_iter()
+	let htlc_vtxos = wallet.inner.db.get_wallet_vtxos(&htlcs.vtxo_ids).await
+		.context("failed to load htlc vtxos").retry()?;
+	// A spent HTLC was paid out to the user's payout address, so it comes back too.
+	let returned = htlc_vtxos.iter().map(|v| v.vtxo.amount()).sum::<Amount>();
+	let vtxos = htlc_vtxos.into_iter()
 		.filter(|v| v.state.kind() != VtxoStateKind::Spent)
 		.map(|v| v.vtxo)
 		.collect::<Vec<_>>();
@@ -938,15 +940,14 @@ pub(crate) async fn exit_lightning_send_htlcs(
 
 	wallet.inner.exit.start_exit_for_vtxos(&vtxos).await.retry()?;
 
-	let exited = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
-	let effective = match (send.total_amount().to_signed(), exited.to_signed()) {
-		(Ok(send), Ok(exited)) => exited - send,
+	let effective = match (send.total_amount().to_signed(), returned.to_signed()) {
+		(Ok(send), Ok(returned)) => returned - send,
 		_ => abort!("invalid send/revoked amounts"),
 	};
 	if effective != SignedAmount::ZERO {
 		warn!(
-			"Movement {} should have fee of zero, but got {}: total = {}, exited = {}",
-			htlcs.movement_id, effective, send.total_amount(), exited,
+			"Movement {} should have fee of zero, but got {}: total = {}, exited or paid out = {}",
+			htlcs.movement_id, effective, send.total_amount(), returned,
 		);
 	}
 	wallet.inner.movements.finish_movement_with_update(
