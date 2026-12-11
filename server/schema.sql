@@ -1647,8 +1647,7 @@ CREATE TABLE public.round (
     expiry integer NOT NULL,
     swept_at timestamp with time zone,
     created_at timestamp with time zone NOT NULL,
-    refresh_proof_v1 bytea,
-    funding_wallet_pending boolean DEFAULT false NOT NULL
+    refresh_proof_v1 bytea
 );
 
 
@@ -3131,6 +3130,13 @@ CREATE INDEX cln_xpay_pending_ix ON public.cln_xpay USING btree (lightning_node_
 
 
 --
+-- Name: expiry_payout_input_vtxo_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX expiry_payout_input_vtxo_id_idx ON public.expiry_payout_input USING btree (vtxo_id);
+
+
+--
 -- Name: expiry_payout_vtxo_vtxo_id_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3317,13 +3323,6 @@ CREATE INDEX round_expiry_ix ON public.round USING btree (expiry, ((swept_at IS 
 --
 
 CREATE UNIQUE INDEX round_funding_tx_id_uix ON public.round USING btree (funding_txid) INCLUDE (swept_at);
-
-
---
--- Name: round_funding_wallet_pending; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX round_funding_wallet_pending ON public.round USING btree (id) WHERE funding_wallet_pending;
 
 
 --
