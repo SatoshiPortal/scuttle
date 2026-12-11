@@ -642,6 +642,26 @@ impl ClnHoldProcess {
 		htlc_subscription: &LightningHtlcSubscription,
 		reason: &str,
 	) -> anyhow::Result<()> {
+		let hash = PaymentHash::from(*payment_hash);
+		// In expiry payout mode a grant fulfilled off-chain or on-chain, or a granted
+		// receive whose preimage is stored, is owed to the receiver: canceling the hold
+		// invoice would refund its payer as well.
+		if self.db.expiry_payouts() {
+			let granted = htlc_subscription.status == LightningHtlcSubscriptionStatus::HtlcsReady;
+			let owed = self.db.read(async |t| {
+				let fulfilled = t.query_opt("
+					SELECT 1 FROM vtxo v
+					JOIN htlc_vtxo h ON h.id = v.id
+					WHERE v.lightning_htlc_subscription_id = $1
+						AND h.direction = 'outgoing'
+						AND (h.offchain_resolution = 'fulfilled' OR h.chain_resolution = 'fulfilled')
+					LIMIT 1
+				", &[&htlc_subscription.id]).await?.is_some();
+				Ok(fulfilled || (granted && t.get_htlc_settlement_by_payment_hash(hash).await?.is_some()))
+			}).await?;
+			ensure!(!owed, "receive grant was fulfilled or its preimage is stored, refusing to cancel");
+		}
+
 		hold_client.cancel(hold::CancelRequest {
 			payment_hash: payment_hash.to_byte_array().to_vec(),
 		}).await?;
@@ -655,7 +675,6 @@ impl ClnHoldProcess {
 		// status we saw. A subscription settled in the meantime keeps its
 		// settlement, and its payment attempt is left alone.
 		let node_id = self.node_id;
-		let hash = PaymentHash::from(*payment_hash);
 		let canceled = self.db.write(async |t| {
 			// A receive whose intra-Ark payment went through is owed to the
 			// receiver: canceling it would keep the sender's VTXOs and the
