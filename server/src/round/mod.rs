@@ -1881,8 +1881,10 @@ async fn perform_round(
 	telemetry::set_round_seq(round_seq);
 
 	let mut max_output_vtxos = Tree::max_leaves_for_depth(srv.config.nb_round_nonces);
+	// Leave room under the per-root owner cap for the owners that arkoor
+	// payments add to the round's tree later.
 	if srv.config.expiry_payouts {
-		max_output_vtxos = max_output_vtxos.min(crate::database::Tx::MAX_PAYOUT_MAILBOXES_PER_ROOT);
+		max_output_vtxos = max_output_vtxos.min(1_500);
 	}
 	let round_data = RoundData {
 		// The maximum number of output vtxos per round based on the max number
