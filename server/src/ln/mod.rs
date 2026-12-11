@@ -1234,16 +1234,35 @@ impl Server {
 		};
 		let builder = self.validate_cosign_request(validation, cosign_request)
 			.badarg("invalid cosign request")?;
+		// In expiry payout mode, check the destination mailbox bindings before the
+		// preimage is stored or the hold invoice settled, so a bad request never
+		// charges the payer.
+		if self.config.expiry_payouts {
+			destinations.bindings_for_package(&builder, true)?;
+		}
 
 		// Record the preimage in the settler so the watchman signer/policy
 		// can find it if this VTXO ends up being claimed on-chain.
 		// The settler is the single source of truth for preimages; all
 		// settlement paths (cooperative and on-chain) converge here.
-		// The same write refuses a grant that an expiry payout decided. The
-		// preimage of that receive is then never stored, so its payer is not
-		// charged.
+		// The same write refuses a grant that an expiry payout decided, or that
+		// is no longer unclaimed off-chain. The preimage of that receive is then
+		// never stored, so its payer is not charged.
 		let checkpoint = self.db.write(async |t| {
 			t.guard_spend_changes(&htlc_ids).await?;
+			if first_claim && t.expiry_payouts() {
+				let id_strs = htlc_ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+				let unusable = t.query_opt("
+					SELECT vtxo_id FROM vtxo
+					WHERE vtxo_id = ANY($1)
+						AND (confirmed_height IS NOT NULL OR spend_state <> 'htlc-recv-unclaimed')
+					ORDER BY vtxo_id LIMIT 1
+				", &[&id_strs]).await?;
+				if let Some(row) = unusable {
+					let id: &str = row.get("vtxo_id");
+					return badarg!("receive grant {} is no longer unclaimed off-chain", id);
+				}
+			}
 			t.store_htlc_settlement(payment_preimage).await
 		}).await.context("could not record htlc settlement")?;
 		self.htlc_settler.notify_stored(checkpoint, payment_hash);
