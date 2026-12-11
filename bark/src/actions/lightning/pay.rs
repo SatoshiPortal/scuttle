@@ -938,12 +938,23 @@ pub(crate) async fn exit_lightning_send_htlcs(
 
 	wallet.inner.exit.start_exit_for_vtxos(&vtxos).await.retry()?;
 
+	let exited = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
+	let effective = match (send.total_amount().to_signed(), exited.to_signed()) {
+		(Ok(send), Ok(exited)) => exited - send,
+		_ => abort!("invalid send/revoked amounts"),
+	};
+	if effective != SignedAmount::ZERO {
+		warn!(
+			"Movement {} should have fee of zero, but got {}: total = {}, exited = {}",
+			htlcs.movement_id, effective, send.total_amount(), exited,
+		);
+	}
 	wallet.inner.movements.finish_movement_with_update(
 		htlcs.movement_id,
 		MovementStatus::Failed,
 		MovementUpdate::new()
-			.effective_balance(SignedAmount::ZERO)
-			.fee(Amount::ZERO)
+			.effective_balance(effective)
+			.fee(effective.unsigned_abs())
 			.exited_vtxos(&vtxos),
 	).await.retry()?;
 
