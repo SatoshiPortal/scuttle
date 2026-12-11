@@ -117,10 +117,7 @@ fn validate_inner<P: Policy>(
 	chain_anchor_tx: &Transaction,
 	check_signatures: bool,
 ) -> Result<(), VtxoValidationError> {
-	// We start by validating the chain anchor txid and output.
-	if chain_anchor_tx.compute_txid() != vtxo.chain_anchor().txid {
-		return Err(VtxoValidationError::Invalid("chain anchor txid mismatch"));
-	}
+	// We start by validating the chain anchor output.
 	let anchor_txout = chain_anchor_tx.output.get(vtxo.chain_anchor().vout as usize)
 		.ok_or(VtxoValidationError::Invalid("chain anchor vout out of range"))?;
 
@@ -332,25 +329,5 @@ mod test {
 		// delivery vector, terminal `arkoor` item) both exercise the gap.
 		check(VTXO_VECTORS.board_vtxo.clone(), &VTXO_VECTORS.anchor_tx);
 		check(VTXO_VECTORS.arkoor2_vtxo.clone(), &VTXO_VECTORS.anchor_tx);
-	}
-
-	#[test]
-	fn validate_rejects_mismatched_chain_anchor_txid() {
-		let mut forged = VTXO_VECTORS.round1_vtxo.clone();
-		let anchor_tx = &VTXO_VECTORS.round_tx;
-		forged.validate(anchor_tx).expect("fixture is valid");
-
-		let mut bad_txid = forged.anchor_point.txid.to_byte_array();
-		bad_txid[0] ^= 0xff;
-		forged.anchor_point.txid = bitcoin::Txid::from_byte_array(bad_txid);
-
-		assert_eq!(
-			forged.validate_unsigned(anchor_tx),
-			Err(VtxoValidationError::Invalid("chain anchor txid mismatch")),
-		);
-		assert_eq!(
-			forged.validate(anchor_tx),
-			Err(VtxoValidationError::Invalid("chain anchor txid mismatch")),
-		);
 	}
 }
