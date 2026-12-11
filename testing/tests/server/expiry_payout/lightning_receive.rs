@@ -502,7 +502,7 @@ async fn expiry_payout_succeeded_payment_prevents_receive_cancellation() {
 	srv.start().await.unwrap();
 	srv.add_stdout_handler(move |line: &str| {
 		let refused = server_log::parse_record(line).is_ok_and(|record| record.message
-			.contains("intra-Ark receive already has a stored settlement, refusing to cancel"));
+			.contains("the payment funding this receive succeeded, refusing to cancel it"));
 		if refused {
 			let _ = guard_tx.send(());
 		}

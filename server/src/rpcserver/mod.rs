@@ -129,9 +129,7 @@ impl ToStatus for anyhow::Error {
 			tonic::Status::with_metadata(tonic::Code::InvalidArgument, format!("{:#}", self), metadata)
 		} else if let Some(_) = self.downcast_ref::<Unavailable>() {
 			tonic::Status::unavailable(format!("{:#}", self))
-		} else if self.downcast_ref::<StoredMailboxConflict>().is_some()
-			|| self.downcast_ref::<crate::ln::node_manager::HoldInvoiceCancelled>().is_some()
-		{
+		} else if self.downcast_ref::<StoredMailboxConflict>().is_some() {
 			tonic::Status::failed_precondition(format!("{:#}", self))
 		} else if self.downcast_ref::<RootMailboxCapReached>().is_some() {
 			tonic::Status::invalid_argument(format!("{:#}", self))

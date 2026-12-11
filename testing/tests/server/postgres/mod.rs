@@ -1773,9 +1773,15 @@ async fn lightning_payment_attempt_result_update() {
 	assert!(attempt.final_amount_msat.is_none());
 
 	let updated_at = db.write(async |t| t.update_lightning_payment_attempt_result(
-		&attempt, LightningPaymentStatus::Failed, Some("test failure"), None,
+		&attempt, LightningPaymentStatus::Succeeded, None, Some(9999),
 	).await).await.unwrap();
 	assert!(updated_at.is_some(), "update should return new updated_at");
+
+	// Verify changes persisted
+	let attempt2 = db.read(async |t| t.get_latest_payment_attempt_by_payment_hash(
+		(&bolt11).into()
+	).await).await.unwrap().expect("attempt still present");
+	assert_eq!(attempt2.final_amount_msat, Some(9999));
 
 	// A later attempt for the same invoice doesn't take over the finished
 	// attempt's notification.
@@ -1788,23 +1794,6 @@ async fn lightning_payment_attempt_result_update() {
 	let mailbox = db.read(async |t| t.get_lightning_sender_mailbox_id(attempt.id).await)
 		.await.unwrap();
 	assert_eq!(mailbox, Some(sender_mailbox));
-
-	let attempt2 = db.read(async |t| t.get_open_lightning_payment_attempt_by_payment_hash(
-		(&bolt11).into()
-	).await).await.unwrap().expect("second attempt present");
-	let updated_at = db.write(async |t| t.update_lightning_payment_attempt_result(
-		&attempt2, LightningPaymentStatus::Succeeded, None, Some(9999),
-	).await).await.unwrap();
-	assert!(updated_at.is_some(), "update should return new updated_at");
-
-	// Verify changes persisted and a succeeded payment hash rejects new attempts.
-	let latest = db.read(async |t| t.get_latest_payment_attempt_by_payment_hash(
-		(&bolt11).into()
-	).await).await.unwrap().expect("attempt still present");
-	assert_eq!(latest.final_amount_msat, Some(9999));
-	db.write(async |t| t.store_lightning_payment_start(
-		node_id, &invoice, sat(1000), Some(&other_mailbox), &[], None, BlockHeight::new(1), sat(1), Some("bark"), Duration::from_secs(60), None, None,
-	).await).await.expect_err("succeeded payment hash must refuse new attempts");
 }
 
 /// xpay can give up while parts are still pending. Its error is stored then,
@@ -1949,7 +1938,7 @@ async fn mark_htlc_send_vtxos_ln_spent_for_settled_attempt() {
 		&attempt, LightningPaymentStatus::Succeeded, None, None,
 	).await).await.unwrap().expect("attempt should have transitioned to Succeeded");
 
-	db.write(async |t| t.mark_htlc_send_vtxos_ln_spent(attempt.id).await).await.unwrap();
+	db.write(async |t| t.mark_htlc_send_vtxos_ln_spent(attempt.payment_hash).await).await.unwrap();
 
 	// The funding vtxo must be flagged ln-spent.
 	let db_client = ctx.postgres_manager().database_client(Some(&ctx.test_name)).await;

@@ -6,6 +6,7 @@ use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 
 use ark::{ServerVtxo, ServerVtxoPolicy};
 use ark::encode::ProtocolEncoding;
+use ark::lightning::PaymentHash;
 use ark::test_util::VTXO_VECTORS;
 use bark::lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
 use server::ExpiryPayoutRefusal;
@@ -53,7 +54,7 @@ async fn insert_raw_vtxo(t: &Tx<'_>, vtxo: &ServerVtxo<ark::vtxo::Full>, state: 
 /// A write that competes with an expiry decision.
 enum Write {
 	/// Mark the sources of a successful payment spent.
-	PaymentSucceeded(i64),
+	PaymentSucceeded(PaymentHash),
 	Tree(VtxoTreeUpdate),
 }
 
@@ -70,7 +71,7 @@ async fn write_behind_decision(db: &Db, vtxo: &str, write: Write) -> anyhow::Res
 			competing.write(async |t| {
 				pid_send.send(t.query_one("SELECT pg_backend_pid()", &[]).await?.get::<_, i32>(0)).unwrap();
 				match write {
-					Write::PaymentSucceeded(attempt_id) => t.mark_htlc_send_vtxos_ln_spent(attempt_id).await,
+					Write::PaymentSucceeded(hash) => t.mark_htlc_send_vtxos_ln_spent(hash).await,
 					Write::Tree(update) => t.execute_vtxo_tree_update(update).await.map(|_| Vec::new()),
 				}
 			}).await
@@ -194,7 +195,7 @@ async fn expiry_payout_decision_keeps_source_from_payment() {
 	db.write(async |t| t.update_lightning_payment_attempt_result(&attempt, LightningPaymentStatus::Succeeded, None, None)
 		.await).await.unwrap().unwrap();
 
-	let reported = write_behind_decision(&db, &id, Write::PaymentSucceeded(attempt.id)).await.unwrap();
+	let reported = write_behind_decision(&db, &id, Write::PaymentSucceeded(attempt.payment_hash)).await.unwrap();
 	assert_eq!(reported, vec![vtxo.id()], "the decided source is reported, not taken");
 	assert_eq!(db.read(async |t| t.get_user_vtxo_by_id(vtxo.id()).await).await.unwrap().spend_state, SpendState::Spent);
 }

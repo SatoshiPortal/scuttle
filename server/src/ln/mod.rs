@@ -339,6 +339,8 @@ impl Server {
 		intent_nonce: Option<Vec<u8>>,
 		source_owner_signature: Vec<u8>,
 	) -> anyhow::Result<()> {
+		//TODO(stevenroose) validate vtxo generally (based on input)
+		check_max_amount("lightning send", payment_amount, self.config.max_ln_send_amount)?;
 		// The send intent signs the retry time as the client requested it.
 		let requested_retry_for_secs = retry_for.map(|d| d.as_secs() as u32);
 
@@ -368,9 +370,6 @@ impl Server {
 		} else {
 			None
 		};
-
-		//TODO(stevenroose) validate vtxo generally (based on input)
-		check_max_amount("lightning send", payment_amount, self.config.max_ln_send_amount)?;
 
 		let chain_tip = self.sync_manager.chain_tip().height;
 		let mut vtxos = vec![];
@@ -505,14 +504,9 @@ impl Server {
 				// reason, and this is the failure path, so the extra read is
 				// rare. A missing attempt reports unspecified rather than
 				// failing the call.
-				let error = self.db.read(async |t| {
-					if !source_ids.is_empty() && self.config.expiry_payouts {
-						Ok(t.get_latest_payment_attempt_by_htlc_vtxos(source_ids).await?
-							.filter(|attempt| attempt.payment_hash == payment_hash))
-					} else {
-						t.get_latest_payment_attempt_by_payment_hash(payment_hash).await
-					}
-				}).await.inspect_err(|e| {
+				let error = self.db.read(async |t|
+					t.get_latest_payment_attempt_by_payment_hash(payment_hash).await
+				).await.inspect_err(|e| {
 					warn!("Failed to look up attempt for {}: {:#}", payment_hash, e);
 				}).ok().flatten().and_then(|a| a.error);
 				let kind = LightningFailureKind::classify(error.as_deref());
@@ -588,6 +582,7 @@ impl Server {
 		let attempt = db.read(async |t|
 			t.get_latest_payment_attempt_by_htlc_vtxos(&htlc_vtxo_ids).await
 		).await?;
+		let subscription_id = attempt.as_ref().and_then(|a| a.lightning_htlc_subscription_id);
 
 		// If payment not found but input vtxos are found, we can allow revoke
 		if let Some(attempt) = attempt {
@@ -660,31 +655,27 @@ impl Server {
 			let htlc_recvs_expired = htlc_recvs_expired(
 				self.config.expiry_payouts, &htlc_vtxos, tip, watchman_tip,
 			);
-			// Check every subscription ever linked to any attempt on these HTLCs
-			// inside the write transaction (never relying on a single LIMIT 1
-			// read outside the tx, which a refused retry could shadow).
-			let subscription_ids = t.get_htlc_subscription_ids_by_htlc_vtxos(&htlc_vtxo_ids).await?;
-			for subscription_id in subscription_ids {
-				if let Some((status, htlc_recvs_granted)) = t.cancel_revocable_htlc_subscription(
-					subscription_id, htlc_recvs_expired,
-				).await? {
-					// Stays committed even once the grants expired: the sender then
-					// refunds on-chain, where our preimage clause stays an alternative
-					// only until the sender spends the timeout branch.
-					let committed = match status {
-						LightningHtlcSubscriptionStatus::Settled => true,
-						LightningHtlcSubscriptionStatus::HtlcsReady => !htlc_recvs_expired,
-						LightningHtlcSubscriptionStatus::Canceled =>
-							htlc_recvs_granted && !htlc_recvs_expired,
-						LightningHtlcSubscriptionStatus::Created
-							| LightningHtlcSubscriptionStatus::Accepted => false,
-					};
-					if committed {
-						return badarg!(
-							"invoice receive is already committed (status: {status}), \
-							cannot revoke: the payment can still be claimed",
-						);
-					}
+			let canceled = match subscription_id {
+				Some(id) => t.cancel_revocable_htlc_subscription(id, htlc_recvs_expired).await?,
+				None => None,
+			};
+			if let Some((status, htlc_recvs_granted)) = canceled {
+				// Stays committed even once the grants expired: the sender then
+				// refunds on-chain, where our preimage clause stays an alternative
+				// only until the sender spends the timeout branch.
+				let committed = match status {
+					LightningHtlcSubscriptionStatus::Settled => true,
+					LightningHtlcSubscriptionStatus::HtlcsReady => !htlc_recvs_expired,
+					LightningHtlcSubscriptionStatus::Canceled =>
+						htlc_recvs_granted && !htlc_recvs_expired,
+					LightningHtlcSubscriptionStatus::Created
+						| LightningHtlcSubscriptionStatus::Accepted => false,
+				};
+				if committed {
+					return badarg!(
+						"invoice receive is already committed (status: {status}), \
+						cannot revoke: the payment can still be claimed",
+					);
 				}
 			}
 
@@ -1156,13 +1147,8 @@ impl Server {
 			.not_found([payment_hash], "no pending payment with this payment hash")?;
 
 		let is_self_payment = self.db.read(async |t|
-			t.get_lightning_payment_attempt_by_subscription_id(sub.id).await
+			t.get_open_lightning_payment_attempt_by_subscription_id(sub.id).await
 		).await?.is_some();
-
-		let captaind_tip = self.sync_manager.chain_tip().height;
-		let watchman_tip = self.db.read(async |t| t.get_highest_block(BlockTable::Watchmand).await).await?
-			.map(|b| b.height);
-		let effective_tip = watchman_tip.map_or(captaind_tip, |w| captaind_tip.max(w));
 
 		match sub.status {
 			// Cosigning releases the granted HTLC-recv VTXOs; that is only safe
@@ -1183,7 +1169,7 @@ impl Server {
 				};
 				validate_receive_claim(
 					lowest_incoming_htlc_expiry,
-					effective_tip,
+					self.sync_manager.chain_tip().height,
 					margin,
 				)?;
 			},
@@ -1202,8 +1188,12 @@ impl Server {
 		let mut htlc_vtxos = self.db.read(async |t| t.get_user_vtxos_by_id(&sub.htlc_vtxos).await).await?;
 		htlc_vtxos.sort_by_key(|v| v.vtxo_id);
 		if self.config.expiry_payouts && first_claim {
-			// Check both the HTLC expiry and the backing pool tree's expiry so
-			// forwarded claims cannot expire on the pool tree mid-claim.
+			// A grant is paid out when its HTLC or its pool tree expires, and
+			// the watchman decides at its own tip, which can be ahead.
+			let tip = self.sync_manager.chain_tip().height;
+			let watchman_tip = self.db.read(async |t| t.get_highest_block(BlockTable::Watchmand).await).await?
+				.map(|b| b.height);
+			let tip = watchman_tip.map_or(tip, |w| tip.max(w));
 			let lowest_grant_expiry = htlc_vtxos.iter().map(|grant| {
 				let htlc_expiry = grant.vtxo.policy()
 					.as_server_htlc_recv().map(|policy| policy.htlc_expiry)
@@ -1211,7 +1201,7 @@ impl Server {
 				Ok(htlc_expiry.min(grant.vtxo.expiry_height()))
 			}).collect::<anyhow::Result<Vec<_>>>()?
 				.into_iter().min().context("receive has no granted HTLC expiry")?;
-			validate_receive_claim(lowest_grant_expiry, effective_tip,
+			validate_receive_claim(lowest_grant_expiry, tip,
 				RECEIVE_CLAIM_EXPIRY_MARGIN).badarg("HTLC receive grant is too close to expiry")?;
 		}
 
@@ -1244,9 +1234,6 @@ impl Server {
 		};
 		let builder = self.validate_cosign_request(validation, cosign_request)
 			.badarg("invalid cosign request")?;
-		// Validate destination mailbox bindings before recording the preimage
-		// or settling the inbound hold invoice.
-		destinations.bindings_for_package(&builder, self.config.expiry_payouts)?;
 
 		// Record the preimage in the settler so the watchman signer/policy
 		// can find it if this VTXO ends up being claimed on-chain.
@@ -1257,27 +1244,13 @@ impl Server {
 		// charged.
 		let checkpoint = self.db.write(async |t| {
 			t.guard_spend_changes(&htlc_ids).await?;
-			if first_claim {
-				let id_strs = htlc_ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-				let unusable = t.query_opt("
-					SELECT vtxo_id FROM vtxo
-					WHERE vtxo_id = ANY($1)
-						AND (confirmed_height IS NOT NULL OR spend_state <> 'htlc-recv-unclaimed')
-					ORDER BY vtxo_id LIMIT 1
-				", &[&id_strs]).await?;
-				if let Some(row) = unusable {
-					let id: &str = row.get("vtxo_id");
-					return badarg!("receive grant {} is no longer unclaimed off-chain", id);
-				}
-			}
 			t.store_htlc_settlement(payment_preimage).await
 		}).await.context("could not record htlc settlement")?;
 		self.htlc_settler.notify_stored(checkpoint, payment_hash);
 
-		// Settle the hold invoice (or intra-Ark attempt) synchronously before
-		// releasing the grant, so the inbound HTLC / sender HTLC-send is
-		// discharged while still live and without depending on HoldSettler.
-		if matches!(sub.status, LightningHtlcSubscriptionStatus::HtlcsReady) {
+		// Settle the hold invoice before releasing the grant, so the inbound
+		// HTLC is collected while it is still live.
+		if !is_self_payment && matches!(sub.status, LightningHtlcSubscriptionStatus::HtlcsReady) {
 			self.lightning_manager.settle_invoice(sub.id, payment_preimage).await
 				.context("could not settle hold invoice, refusing to release the claim")?;
 		}
