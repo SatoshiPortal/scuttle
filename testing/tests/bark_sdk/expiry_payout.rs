@@ -1181,6 +1181,39 @@ async fn expiry_payout_recipient_holds_a_receive_with_a_bad_status() {
 	assert_eq!(recipient.balance().await.unwrap().spendable, sat(60_000));
 }
 
+/// When one VTXO of a received arkoor payment is bound to another wallet's
+/// owner mailbox, the recipient keeps holding that VTXO and credits the other
+/// VTXO of the same payment once the server registers it.
+#[tokio::test]
+async fn expiry_payout_foreign_coin_does_not_hold_back_the_others() {
+	let ctx = TestContext::new("bark_sdk/expiry_payout_foreign_coin_does_not_hold_back_the_others").await;
+	let (srv, proxy, server) = payout_server(&ctx).await;
+	let sender = ctx.bark_sdk("sender", &srv).boarded(sat(100_000)).boarded(sat(100_000))
+		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
+	let recipient = ctx.bark_sdk("recipient", &server)
+		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
+	recipient.stop_daemon_wait().await.unwrap();
+	let address = recipient.new_address().await.unwrap();
+	sender.send_arkoor_payment(&address, sat(150_000)).await.unwrap();
+	let db = Db::connect(&srv.config().postgres).await.unwrap();
+	let received = db.read(async |t| t.get_vtxos_by_policy_page(address.policy(), None, 10).await).await.unwrap();
+	assert_eq!(received.len(), 2);
+	let (marked, other) = (received[0].vtxo_id, &received[1]);
+	let owner = sender.mailbox_identifier().as_pubkey().serialize().to_vec();
+	proxy.bad_status.lock().unwrap().insert(marked.to_bytes().to_vec(), Some(owner));
+
+	recipient.sync_mailbox().await.unwrap();
+	recipient.sync_mailbox().await.unwrap();
+	let spendable = recipient.spendable_vtxos().await.unwrap().into_iter().map(|v| v.id()).collect::<Vec<_>>();
+	assert!(spendable.contains(&other.vtxo_id), "the registered VTXO must be spendable: {spendable:?}");
+	assert!(!spendable.contains(&marked), "the foreign VTXO must stay held: {spendable:?}");
+	assert_eq!(recipient.balance().await.unwrap().spendable, other.vtxo.amount());
+
+	proxy.bad_status.lock().unwrap().clear();
+	recipient.sync_mailbox().await.unwrap();
+	assert_eq!(recipient.balance().await.unwrap().spendable, sat(150_000));
+}
+
 /// Counts the recovery posts and chain registrations of a wallet, and the
 /// recovery posts that the server refuses.
 #[derive(Clone, Default)]
