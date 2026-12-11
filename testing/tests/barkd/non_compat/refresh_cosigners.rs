@@ -1,16 +1,17 @@
 //! End-to-end regtest using a cosignerd executable with refresh_v1 support.
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use axum::{body::{Body, to_bytes}, extract::Request, http::StatusCode, response::Response, Router};
 use ark::attestations::DelegatedRoundParticipationAttestation;
 use ark::bitcoin::hashes::Hash;
-use ark::bitcoin::secp256k1::PublicKey;
+use ark::SECP;
+use ark::bitcoin::secp256k1::{Keypair, PublicKey, rand::thread_rng};
 use ark::tree::signed::{UnlockHash, VtxoTreeSpec};
 use ark::vtxo::refresh::RefreshCosignerPolicy;
 use ark::{ProtocolEncoding, VtxoPolicy, VtxoRequest};
 use ark_testing::{btc, sat, Barkd, TestContext};
 use ark_testing::constants::ROUND_CONFIRMATIONS;
-use reqwest::Url;
 use server::database::{Db, rounds::StoredRoundOutput};
 use server::config::{RefreshCosignerConfig, RefreshCosignerEndpoint};
 use server_rpc::protos::{self, round_event::Event};
@@ -69,15 +70,13 @@ impl Drop for Signer {
 
 impl Signer {
 	pub(super) async fn create(ctx: &TestContext, i: usize, executable: PathBuf, gated: bool) -> Self {
-		let db = ctx.postgres_manager().request_database(&format!("refresh_signer_{}", i)).await;
-		let mut url = Url::parse("postgres://localhost").unwrap();
-		url.set_host(Some(&db.host)).unwrap();
-		url.set_port(Some(db.port)).unwrap();
-		if let Some(user) = db.user { url.set_username(&user).unwrap(); }
-		if let Some(pass) = db.password { url.set_password(Some(pass.leak_ref())).unwrap(); }
-		url.set_path(&db.name);
 		let data = ctx.datadir.join(format!("signer_{}", i));
 		std::fs::create_dir_all(&data).unwrap();
+		// cosignerd reads its identity key from identity.key in its data_dir, which must be 0600.
+		let key = Keypair::new(&SECP, &mut thread_rng());
+		let key_file = data.join("identity.key");
+		std::fs::write(&key_file, key.secret_key().display_secret().to_string()).unwrap();
+		std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 		let config = data.join("cosignerd.toml");
 		let listen = format!("127.0.0.1:{}", ark_testing::ports::pick_port());
 		let (domain, gate) = if gated {
@@ -90,19 +89,16 @@ impl Signer {
 			(domain, Some((gate, task)))
 		} else { (listen.clone(), None) };
 		let config_text = format!(
-			"data_dir = {:?}\nlisten = {:?}\ndomain = {:?}\ndatabase_url = {:?}\nallow_any_coordinator = true\n",
-			data, listen, domain, url.as_str(),
+			"data_dir = {:?}\nlisten = {:?}\ndomain = {:?}\nallow_any_coordinator = true\n",
+			data, listen, domain,
 		);
 		std::fs::write(&config, config_text).unwrap();
-		let result = Command::new(&executable).env_remove("COSIGNERD_EXEC").arg("-C").arg(&config).arg("create").output().await.unwrap();
-		assert!(result.status.success(), "creating signer: {}", String::from_utf8_lossy(&result.stderr));
-		let info: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join(".well-known/snot")).unwrap()).unwrap();
-		let identity = info["cosigner_pubkey"].as_str().unwrap().parse().unwrap();
+		let identity = key.public_key();
 		Self { config, executable, listen, gate, endpoint: RefreshCosignerEndpoint { identity, url: format!("http://{}", domain) } }
 	}
 
 	pub(super) async fn start(&self) -> Child {
-		let mut proc = Command::new(&self.executable).env_remove("COSIGNERD_EXEC").arg("-C").arg(&self.config).arg("start")
+		let mut proc = Command::new(&self.executable).env_remove("COSIGNERD_EXEC").arg("-C").arg(&self.config)
 			.kill_on_drop(true).spawn().unwrap();
 		tokio::time::timeout(Duration::from_secs(15), async {
 			loop {
