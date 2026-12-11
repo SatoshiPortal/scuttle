@@ -12,7 +12,7 @@ use bdk_wallet::error::CreateTxError;
 use bdk_wallet::LocalOutput;
 use bitcoin::{psbt, sighash, Amount, FeeRate, OutPoint, ScriptBuf, Sequence, Transaction, Txid, Weight};
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use ark::{ServerVtxo, ServerVtxoPolicy, VtxoPolicy};
 use ark::fees::ExpiryPayoutFees;
@@ -27,6 +27,20 @@ use crate::database::expiry_payout::payout::PendingExpiryPayout;
 use crate::wallet::PersistedWallet;
 
 use super::{saturating_add_feerates, Watchman};
+
+/// Returned when an operator-only expired root (zero owner outputs) cannot cover
+/// its own mining fee at the current feerate. Watchman never sponsors operator
+/// sweeps from its own wallet; it silently defers until the feerate drops.
+#[derive(Debug)]
+struct UneconomicalOperatorSweep;
+
+impl std::fmt::Display for UneconomicalOperatorSweep {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("operator-only expiry sweep cannot cover its own fee")
+	}
+}
+
+impl std::error::Error for UneconomicalOperatorSweep {}
 
 impl Watchman {
 	/// Run the sweep pass. In payout mode it runs as a background task, so
@@ -218,8 +232,7 @@ impl Watchman {
 					// Never spend watchman funds to sponsor an operator-only sweep
 					// whose expired root cannot cover its own mining fee.
 					if group.payouts.is_empty() {
-						return Err(CreateTxError::CoinSelection(missing))
-							.context("operator-only expiry sweep cannot cover its own fee");
+						return Err(UneconomicalOperatorSweep.into());
 					}
 					let shortfall = missing.needed.checked_sub(missing.available).unwrap_or(Amount::ZERO);
 					let Some(point) = next_sponsor_utxo(
@@ -273,7 +286,11 @@ impl Watchman {
 			let Some(view) = self.db.read(async |t| t.get_highest_block(BlockTable::Watchmand).await).await? else { break; };
 			let id = group.id;
 			if let Err(error) = self.process_expiry_payout(view, group).await {
-				warn!(expiry_payout_id = id, error = %format_args!("{error:#}"), "Expiry payout remains pending");
+				if error.downcast_ref::<UneconomicalOperatorSweep>().is_some() {
+					debug!(expiry_payout_id = id, "Deferring uneconomical operator-only expiry sweep");
+				} else {
+					warn!(expiry_payout_id = id, error = %format_args!("{error:#}"), "Expiry payout remains pending");
+				}
 			}
 		}
 		Ok(())

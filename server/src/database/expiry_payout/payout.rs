@@ -98,13 +98,7 @@ impl Tx<'_> {
 			if status == "conflicted" && row.get::<_, bool>("exposed") { continue; }
 			let sats = |column| u64::try_from(row.get::<_, i64>(column));
 			let payout_sat = sats("payout_sat")?;
-			let state = if status != "confirmed" || row.get::<_, Option<bool>>("deep") != Some(true) {
-				ExpiryPayoutState::Pending
-			} else if payout_sat > 0 {
-				ExpiryPayoutState::Paid
-			} else {
-				ExpiryPayoutState::Forfeited
-			};
+			let state = receipt_state(status, row.get::<_, Option<bool>>("deep"), payout_sat);
 			receipts.insert(id, ExpiryPayout {
 				state: state as i32, gross_sat: sats("gross_sat")?, fee_sat: sats("fee_sat")?, payout_sat,
 			});
@@ -319,6 +313,21 @@ impl Tx<'_> {
 	}
 }
 
+/// Determine the user-facing expiry payout state for a decided owner VTXO.
+///
+/// A VTXO with `payout_sat == 0` has no on-chain payout output (absorbed by the
+/// expiry fee / dust floor), so once decided and not conflicted it is already
+/// `Forfeited` even if an uneconomical operator-only sweep is deferred.
+fn receipt_state(status: &str, deep: Option<bool>, payout_sat: u64) -> ExpiryPayoutState {
+	if payout_sat == 0 && status != "conflicted" {
+		ExpiryPayoutState::Forfeited
+	} else if status != "confirmed" || deep != Some(true) {
+		ExpiryPayoutState::Pending
+	} else {
+		ExpiryPayoutState::Paid
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -371,5 +380,16 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn receipt_state_reports_forfeited_without_waiting_for_operator_sweep() {
+		assert_eq!(receipt_state("pending", None, 0), ExpiryPayoutState::Forfeited);
+		assert_eq!(receipt_state("confirmed", Some(false), 0), ExpiryPayoutState::Forfeited);
+		assert_eq!(receipt_state("confirmed", Some(true), 0), ExpiryPayoutState::Forfeited);
+		assert_eq!(receipt_state("conflicted", None, 0), ExpiryPayoutState::Pending);
+		assert_eq!(receipt_state("pending", None, 500), ExpiryPayoutState::Pending);
+		assert_eq!(receipt_state("confirmed", Some(false), 500), ExpiryPayoutState::Pending);
+		assert_eq!(receipt_state("confirmed", Some(true), 500), ExpiryPayoutState::Paid);
 	}
 }
