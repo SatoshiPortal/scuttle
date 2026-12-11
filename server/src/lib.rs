@@ -423,10 +423,6 @@ impl Server {
 			db.clone(), bitcoind.clone(), cfg.network, &wallet_xpriv, WalletKind::Rounds, deep_tip,
 			cfg.min_trusted_confs,
 		).await.context("error loading rounds wallet")?;
-		// The round and its nursery transaction commit together. Replay a signed
-		// anchor left by a crash before BDK persistence before selecting any coins,
-		// and re-broadcast it so an unbroadcast round does not wait for the next block.
-		rounds_wallet.replay_pending_round_fundings().await?;
 		if let Some(list) = bitcoin_address_blocklist.clone() {
 			rounds_wallet.set_address_blocklist(list);
 		}

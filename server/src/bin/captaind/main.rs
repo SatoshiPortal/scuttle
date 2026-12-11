@@ -401,9 +401,6 @@ async fn inner_main() -> anyhow::Result<()> {
 				cfg.min_trusted_confs,
 			).await?;
 
-			// Replay any committed round funding tx before draining so we never
-			// double-spend inputs of a round that crashed before BDK persistence.
-			w.replay_pending_round_fundings().await?;
 			let tx = w.drain(address).await?;
 			println!("{}", tx.compute_txid());
 		}

@@ -1299,17 +1299,6 @@ pub struct SigningVtxoTree {
 	proceed: bool,
 }
 
-/// The integration test places a one-shot marker in its own temporary datadir.
-/// Exiting the process skips Drop, just as losing the process at this boundary would.
-#[cfg(feature = "round-crash-test")]
-fn crash_round_for_test(srv: &Server, point: &str) {
-	let marker = srv.config.data_dir.join(".test-round-crash");
-	if std::fs::read_to_string(&marker).is_ok_and(|value| value == point) {
-		std::fs::remove_file(marker).expect("remove one-shot crash marker");
-		std::process::exit(86);
-	}
-}
-
 impl SigningVtxoTree {
 	fn next_step(&mut self, step: RoundStep) -> TimedRoundStep {
 		self.round_step = self.round_step.proceed(step);
@@ -1438,17 +1427,11 @@ impl SigningVtxoTree {
 		// Construct the final signed vtxo tree.
 		let signed_vtxos = create_signed_vtxo_tree(&mut self, cosign_sigs);
 
-		#[cfg(feature = "round-crash-test")]
-		crash_round_for_test(srv, "before_funding_signature");
 		let signed_round_tx = {
 			let mut wallet = self.rounds_wallet.lock().await;
 			self.funding_tx.sign(&mut wallet).map_err(RoundError::Recoverable)?
 		};
-		#[cfg(feature = "round-crash-test")]
-		crash_round_for_test(srv, "after_funding_signature");
 		persist_round(&mut self, srv, &signed_vtxos, &signed_round_tx).await?;
-		#[cfg(feature = "round-crash-test")]
-		crash_round_for_test(srv, "after_database_commit");
 
 		let finished = RoundFinished {
 			round_seq: self.round_step.round_seq(),
@@ -1461,14 +1444,12 @@ impl SigningVtxoTree {
 		{
 			let mut wallet_lock = self.rounds_wallet.lock().await;
 			wallet_lock.commit_tx(&signed_round_tx);
-			if let Err(e) = wallet_lock.persist_round_funding(self.funding_tx.txid()).await {
+			if let Err(e) = wallet_lock.persist().await {
 				warn!("Failed to persist BDK wallet to db: {:?}", e);
 			}
 		}
 
 		srv.tx_nursery.broadcast(&signed_round_tx, NurseryTxKind::Round).await;
-		#[cfg(feature = "round-crash-test")]
-		crash_round_for_test(srv, "after_broadcast");
 
 		server_rslog!(BroadcastRoundFundingTx, self.round_step,
 			txid: self.funding_tx.txid(),

@@ -60,8 +60,8 @@ impl<'t> Tx<'t> {
 
 		// First, store the round itself.
 		let stmt = self.prepare_typed(
-			"INSERT INTO round (seq, funding_txid, funding_tx, signed_tree, expiry, refresh_proof_v1, funding_wallet_pending, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, TRUE, NOW())
+			"INSERT INTO round (seq, funding_txid, funding_tx, signed_tree, expiry, refresh_proof_v1, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, NOW())
 			RETURNING id;",
 			&[Type::INT8, Type::TEXT, Type::BYTEA, Type::BYTEA, Type::INT4, Type::BYTEA],
 		).await?;

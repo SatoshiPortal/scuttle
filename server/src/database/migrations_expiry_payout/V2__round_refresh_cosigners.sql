@@ -5,8 +5,6 @@ CREATE TABLE round_refresh_receipt (
 	signatures BYTEA NOT NULL CHECK (octet_length(signatures) % 64 = 0),
 	PRIMARY KEY (round_id, output_key)
 );
-ALTER TABLE round ADD COLUMN funding_wallet_pending BOOLEAN NOT NULL DEFAULT FALSE;
-CREATE INDEX round_funding_wallet_pending ON round (id) WHERE funding_wallet_pending;
 CREATE TABLE round_refresh_leaf (
 	round_id BIGINT NOT NULL REFERENCES round(id) ON DELETE CASCADE,
 	vtxo_id BYTEA NOT NULL CHECK (octet_length(vtxo_id) = 36),

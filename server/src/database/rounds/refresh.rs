@@ -1,4 +1,3 @@
-use bitcoin::{Transaction, Txid};
 use bitcoin::secp256k1::{schnorr, XOnlyPublicKey};
 
 use ark::VtxoId;
@@ -14,18 +13,6 @@ use crate::database::Tx;
 
 
 impl<'t> Tx<'t> {
-	/// Signed anchors whose publication committed before the BDK changeset.
-	pub async fn pending_funding_wallet_updates(&self) -> anyhow::Result<Vec<Transaction>> {
-		let rows = self.query("SELECT funding_tx FROM round WHERE funding_wallet_pending ORDER BY id", &[]).await?;
-		rows.iter().map(|row| bitcoin::consensus::deserialize(row.get(0)).map_err(Into::into)).collect()
-	}
-
-	pub async fn finish_funding_wallet_update(&self, txid: Txid) -> anyhow::Result<()> {
-		self.execute("UPDATE round SET funding_wallet_pending = FALSE WHERE funding_txid = $1",
-			&[&txid.to_string()]).await?;
-		Ok(())
-	}
-
 	pub async fn refresh_proof_v1(
 		&self, round: RoundId, id: VtxoId, unlock: UnlockHash, attestation: RoundParticipationStatusAttestation,
 	) -> anyhow::Result<Option<Vec<u8>>> {
