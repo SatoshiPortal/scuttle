@@ -8,16 +8,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use bitcoin::{Amount, BlockHash, Network, ScriptBuf, TxOut};
-use bitcoin::hashes::{sha256, Hash, HashEngine};
-use bitcoin::secp256k1::{rand, schnorr, Keypair, PublicKey, XOnlyPublicKey};
+use bitcoin::hashes::{sha256, Hash};
+use bitcoin::secp256k1::{rand, Keypair, PublicKey, XOnlyPublicKey};
 use rand::seq::SliceRandom;
 use parking_lot::Mutex;
 use bytes::Bytes;
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snot_protocol::coordinator::{CoordinatorSignature, HEADER};
-use snot_protocol::crypto::{Hex32, tagged_engine};
-use snot_protocol::protocol::{CosignResponse, SessionLimits};
+use snot_protocol::crypto::Hex32;
+use snot_protocol::protocol::{CosignResponse, CreateSession, SessionCreated, SessionLimits};
+use snot_protocol::refresh::{RefreshAttempt, RefreshCommitment};
 use snot_protocol::sighash::{SigSpec, SighashType, Tweak};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -96,32 +97,6 @@ pub struct Pool {
 	sign_time: Duration,
 	last_attempt_nodes: AtomicUsize,
 	fixed_sig_bytes: usize,
-}
-
-#[derive(Serialize)]
-struct CreateSession {
-	nb_nonces: usize,
-	refresh_v1: Attempt,
-}
-
-#[derive(Clone, Copy, Serialize)]
-struct Attempt {
-	genesis_hash: Hex32,
-	attempt_id: Hex32,
-}
-
-#[derive(Deserialize)]
-struct SessionCreated {
-	session_pubkey: PublicKey,
-	nonces: Vec<PublicNonce>,
-	refresh_v1: Commitment,
-}
-
-#[derive(Deserialize)]
-struct Commitment {
-	nonce_digest: Hex32,
-	identity_signature: schnorr::Signature,
-	session_signature: schnorr::Signature,
 }
 
 pub struct Session {
@@ -269,20 +244,20 @@ impl Pool {
 		ensure!(count > 0, "cosigner cannot reserve any nonces");
 		let start = Instant::now();
 		let valid_until = start.checked_add(Duration::from_secs(limits.session_ttl_secs)).context("invalid session lifetime")?;
-		let req = CreateSession { nb_nonces: count, refresh_v1: Attempt {
+		let req = CreateSession { nb_nonces: count, refresh_v1: Some(RefreshAttempt {
 			genesis_hash: Hex32(self.chain.to_byte_array()), attempt_id: Hex32(attempt.to_byte_array()),
-		}};
+		})};
 		let s: SessionCreated = self.request(&peer, Method::POST, "/api/v1/session", serde_json::to_vec(&req)?.into(),
 			count.saturating_mul(136).saturating_add(1024)).await?;
 		ensure!(s.nonces.len() == count, "unexpected number of public nonces");
-		let mut digest = tagged_engine("snot/refresh/nonces/v1");
-		digest.input(&(s.nonces.len() as u64).to_le_bytes());
-		for nonce in &s.nonces { digest.input(&nonce.serialize()); }
-		let nonce_digest = sha256::Hash::from_engine(digest);
-		ensure!(s.refresh_v1.nonce_digest.0 == nonce_digest.to_byte_array(), "wrong nonce commitment");
+		let commitment = s.refresh_v1.context("cosigner returned no refresh commitment")?;
+		let nonce_digest = RefreshCommitment::nonce_digest(&s.nonces);
+		ensure!(commitment.nonce_digest == nonce_digest, "wrong nonce commitment");
 		let evidence = RefreshSignerEvidence {
-			identity: peer.identity, session: s.session_pubkey, nonce_digest,
-			identity_signature: s.refresh_v1.identity_signature, session_signature: s.refresh_v1.session_signature,
+			identity: peer.identity, session: musig::pubkey_from(s.session_pubkey),
+			nonce_digest: sha256::Hash::from_byte_array(nonce_digest.0),
+			identity_signature: musig::sig_from(commitment.identity_signature),
+			session_signature: musig::sig_from(commitment.session_signature),
 			output_receipts: Default::default(),
 		};
 		evidence.verify_binding(self.chain, attempt, self.coordinator())?;
