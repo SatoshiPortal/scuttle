@@ -56,6 +56,7 @@ CREATE TABLE expiry_payout_input (
 	vtxo_id TEXT NOT NULL REFERENCES vtxo(vtxo_id),
 	PRIMARY KEY (expiry_payout_id, vtxo_id)
 );
+CREATE INDEX expiry_payout_input_vtxo_id_idx ON expiry_payout_input(vtxo_id);
 
 -- Each signed payout transaction. An earlier attempt can confirm after a
 -- fee bump, so every attempt stays.
