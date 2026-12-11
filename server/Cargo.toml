@@ -32,7 +32,7 @@ anyhow.workspace = true
 serde.workspace = true
 
 # INTERNAL
-snot-protocol = { git = "https://github.com/SatoshiPortal/cosignerd.git", rev = "8d50acbf7e16bd182d82f453dc00e35915aef12e" }
+snot-protocol = { git = "https://github.com/SatoshiPortal/cosignerd.git", rev = "3676d8fec49b9496ff1a76afbf095d0ced8fad9c" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 thiserror.workspace = true
 tokio-postgres.workspace = true
