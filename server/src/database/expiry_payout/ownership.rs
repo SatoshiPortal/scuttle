@@ -142,7 +142,10 @@ impl Tx<'_> {
 		let limit = i64::try_from(Self::MAX_PAYOUT_MAILBOXES_PER_ROOT)?;
 		// Count distinct owner mailboxes that can still owe a payout at expiry:
 		// live states, unforfeited round inputs, and parents of unregistered
-		// arkoors (directly or through a checkpoint).
+		// arkoors (directly or through a checkpoint). An `ln-spent` HTLC send
+		// still counts unless one of its own attempts succeeded: another
+		// attempt on the same payment hash marks it too, and it is then still
+		// paid to its owner.
 		if let Some(row) = self.query_opt("
 			SELECT v.anchor_point, COUNT(DISTINCT m.mailbox_pk)::BIGINT AS owners
 			FROM vtxo v
@@ -150,7 +153,12 @@ impl Tx<'_> {
 			WHERE v.anchor_point = ANY($1)
 				AND v.offboarded_in IS NULL
 				AND (
-					v.spend_state NOT IN ('spent', 'pool', 'ln-spent', 'round-forfeit', 'offboard-forfeit', 'offboard-connector')
+					(v.spend_state NOT IN ('spent', 'pool', 'round-forfeit', 'offboard-forfeit', 'offboard-connector')
+						AND NOT (v.spend_state = 'ln-spent' AND EXISTS (
+							SELECT 1 FROM lightning_payment_attempt_htlc_vtxo l
+							JOIN lightning_payment_attempt a ON a.id = l.lightning_payment_attempt_id
+							WHERE l.vtxo_id = v.vtxo_id AND a.status = 'succeeded'
+						)))
 					OR (v.spent_in_round IS NOT NULL AND EXISTS (
 						SELECT 1 FROM round_part_input i
 						JOIN round_participation p ON p.id = i.participation_id
