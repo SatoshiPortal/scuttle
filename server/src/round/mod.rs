@@ -1827,8 +1827,10 @@ async fn perform_round(
 	telemetry::set_round_seq(round_seq);
 
 	let mut max_output_vtxos = 4_usize.saturating_pow(srv.config.nb_round_nonces as u32);
+	// Leave room under the per-root owner cap for the owners that arkoor
+	// payments add to the round's tree later.
 	if srv.config.expiry_payouts {
-		max_output_vtxos = max_output_vtxos.min(crate::database::Tx::MAX_PAYOUT_MAILBOXES_PER_ROOT);
+		max_output_vtxos = max_output_vtxos.min(1_500);
 	}
 	let admissible_output_vtxos = srv.refresh_cosigners.as_ref()
 		.and_then(|p| p.max_admissible_leaves(&HashSet::new()))
