@@ -117,8 +117,7 @@ impl Chain {
 		}
 	}
 
-	/// Verifies that the chain source is synced before declaring an address
-	/// fresh or rolling back a confirmed payment.
+	/// Verifies that the chain source is synced before declaring an address fresh.
 	pub async fn ensure_synced(&self) -> anyhow::Result<()> {
 		match self {
 			Chain::Bitcoind(b) => b.ensure_synced().await,
@@ -126,15 +125,8 @@ impl Chain {
 		}
 	}
 
-	/// Starts watching an address for a new sale. Returns whether it is
-	/// fresh: no payment to it that the watcher would count.
-	pub async fn watch(&self, address: &Address) -> anyhow::Result<bool> {
-		self.ensure_synced().await?;
-		self.watch_synced(address).await
-	}
-
-	/// Like [`Chain::watch`], assuming the caller already called
-	/// [`Chain::ensure_synced`].
+	/// Starts watching an address for a new sale, assuming the caller already
+	/// called [`Chain::ensure_synced`].
 	pub async fn watch_synced(&self, address: &Address) -> anyhow::Result<bool> {
 		match self {
 			Chain::Bitcoind(b) => {
@@ -253,20 +245,12 @@ impl Bitcoind {
 		Ok(())
 	}
 
-	/// Refuses to declare an address fresh or evaluate reorgs while bitcoind
-	/// is still in initial block download or lagging behind known headers.
+	/// Refuses to declare an address fresh while bitcoind is still in initial
+	/// block download.
 	async fn ensure_synced(&self) -> anyhow::Result<()> {
 		let info = self.call(None, "getblockchaininfo", json!([])).await?;
 		if info.get("initialblockdownload").and_then(|v| v.as_bool()) != Some(false) {
 			bail!("bitcoind is still syncing (initialblockdownload)");
-		}
-		if let (Some(blocks), Some(headers)) = (
-			info.get("blocks").and_then(|v| v.as_u64()),
-			info.get("headers").and_then(|v| v.as_u64()),
-		) {
-			if headers > blocks.saturating_add(1) {
-				bail!("bitcoind is behind headers ({} / {})", blocks, headers);
-			}
 		}
 		Ok(())
 	}
