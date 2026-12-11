@@ -13,6 +13,7 @@ use futures::{stream, StreamExt};
 use server_rpc::{protos, ServerConnection};
 use tokio::sync::OnceCell;
 use crate::Wallet;
+use crate::vtxo::VtxoStateKind;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
@@ -133,7 +134,9 @@ impl Wallet {
 		let mut pending = Vec::new();
 		for origin in self.inner.db.pending_refresh_origins().await? {
 			if retries.contains_key(&origin.id) { continue; }
-			if self.inner.db.get_wallet_vtxo(origin.id).await?.is_some() {
+			let live = self.inner.db.get_wallet_vtxo(origin.id).await?
+				.is_some_and(|v| matches!(v.state.kind(), VtxoStateKind::Spendable | VtxoStateKind::Locked));
+			if live {
 				pending.push(origin);
 			}
 		}
