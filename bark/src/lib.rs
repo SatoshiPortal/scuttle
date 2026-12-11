@@ -2334,6 +2334,7 @@ impl Wallet {
 	///   The fee is paid only when the round runs, near the VTXO's expiry.
 	pub async fn sync(&self) {
 		self.inner.chain.invalidate_caches().await;
+		self.sync_expiry_payouts_if_connected().await;
 
 		futures::join!(
 			async {
@@ -2349,26 +2350,10 @@ impl Wallet {
 				}
 			},
 			async {
-				// Check expiry payouts before syncing pending rounds and boards so
-				// paid-out rounds cancel in the same sync and a cold wallet does not
-				// start unilateral exits on already-paid-out boards, while sharing
-				// the single server connect inside join!.
-				if let Err(e) = self.sync_expiry_payouts().await {
-					warn!("Error syncing expiry payouts: {:#}", e);
+				if let Err(e) = self.sync_pending_rounds().await {
+					warn!("Error while trying to progress rounds awaiting confirmations: {:#}", e);
 				}
-				futures::join!(
-					async {
-						if let Err(e) = self.sync_pending_rounds().await {
-							warn!("Error while trying to progress rounds awaiting confirmations: {:#}", e);
-						}
-						self.schedule_refresh_cosigner_sync();
-					},
-					async {
-						if let Err(e) = self.sync_pending_boards().await {
-							warn!("Error syncing pending boards: {:#}", e);
-						}
-					},
-				);
+				self.schedule_refresh_cosigner_sync();
 			},
 			async {
 				if let Err(e) = self.sync_pending_lightning_send_vtxos().await {
@@ -2388,6 +2373,11 @@ impl Wallet {
 			async {
 				if let Err(e) = self.try_claim_all_lightning_receives(false).await {
 					warn!("Error claiming pending lightning receives: {:#}", e);
+				}
+			},
+			async {
+				if let Err(e) = self.sync_pending_boards().await {
+					warn!("Error syncing pending boards: {:#}", e);
 				}
 			},
 			async {
