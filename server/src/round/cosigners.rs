@@ -86,7 +86,6 @@ const SIGNING_SAFETY_MARGIN: Duration = Duration::from_secs(2);
 
 pub struct Pool {
 	reservation_slots: Semaphore,
-	cleanup_slots: Arc<Semaphore>,
 	client: Client,
 	key: Secret<musig::secpm::Keypair>,
 	chain: BlockHash,
@@ -125,48 +124,11 @@ struct Commitment {
 	session_signature: schnorr::Signature,
 }
 
-struct SessionGuard {
-	pool: Option<Arc<Pool>>,
-	peer: Arc<Peer>,
-	session: PublicKey,
-	valid_until: Instant,
-}
-
-impl SessionGuard {
-	fn disarm(&mut self) {
-		self.pool = None;
-	}
-}
-
-impl Drop for SessionGuard {
-	fn drop(&mut self) {
-		let Some(pool) = self.pool.take() else { return; };
-		if Instant::now() >= self.valid_until {
-			return;
-		}
-		let Ok(handle) = tokio::runtime::Handle::try_current() else { return; };
-		let Ok(permit) = pool.cleanup_slots.clone().try_acquire_owned() else {
-			tracing::debug!(
-				identity = %self.peer.identity, session = %self.session,
-				"Skipping cosigner session cleanup: cleanup queue full",
-			);
-			return;
-		};
-		let peer = self.peer.clone();
-		let session = self.session;
-		handle.spawn(async move {
-			let _permit = permit;
-			pool.abort_session(&peer, session).await;
-		});
-	}
-}
-
 pub struct Session {
 	peer: Arc<Peer>,
 	ready_at: Instant,
 	valid_until: Instant,
 	max_body: usize,
-	guard: SessionGuard,
 	pub evidence: RefreshSignerEvidence,
 	pub nonces: Vec<PublicNonce>,
 }
@@ -230,7 +192,6 @@ impl Pool {
 		// verification work if an operator configures a much larger registry.
 		Ok(Arc::new(Self {
 			reservation_slots: Semaphore::new(16),
-			cleanup_slots: Arc::new(Semaphore::new(32)),
 			client, key: Secret::new(musig::keypair_to(&coordinator)),
 			chain: bitcoin::constants::genesis_block(network).block_hash(),
 			identities: peers.iter().map(|p| p.identity.x_only_public_key().0).collect(),
@@ -321,37 +282,7 @@ impl Pool {
 		Ok(serde_json::from_slice(&response)?)
 	}
 
-	async fn abort_session(&self, peer: &Peer, session: PublicKey) {
-		let path = format!("/api/v1/session/{session}");
-		let Ok(ts) = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
-			return;
-		};
-		let auth = CoordinatorSignature::sign(
-			self.key.leak_ref(), ts, &peer.domain, Method::DELETE.as_str(), &path, &[],
-		);
-		let Ok(url) = peer.url.join(&path) else {
-			return;
-		};
-		match self.client.delete(url).header(HEADER, auth.to_string()).send().await {
-			Ok(resp) if resp.status().is_success() => {
-				tracing::debug!(identity = %peer.identity, %session, "Released unused cosigner session");
-			},
-			Ok(resp) => {
-				tracing::debug!(
-					identity = %peer.identity, %session, status = %resp.status(),
-					"Failed to release unused cosigner session",
-				);
-			},
-			Err(e) => {
-				tracing::debug!(
-					identity = %peer.identity, %session, error = %e,
-					"Failed to release unused cosigner session",
-				);
-			},
-		}
-	}
-
-	async fn reserve(self: &Arc<Self>, peer: Arc<Peer>, attempt: sha256::Hash, requested: usize) -> Result<Session> {
+	async fn reserve(&self, peer: Arc<Peer>, attempt: sha256::Hash, requested: usize) -> Result<Session> {
 		let cached = peer.limits.lock().filter(|(at, _)| at.elapsed() < Duration::from_secs(60));
 		let limits = if let Some((_, l)) = cached { l } else {
 			let l: SessionLimits = self.request(&peer, Method::GET, "/api/v1/limits", Bytes::new(), 1024).await?;
@@ -383,15 +314,9 @@ impl Pool {
 			output_receipts: Default::default(),
 		};
 		evidence.verify_binding(self.chain, attempt, self.coordinator())?;
-		let guard = SessionGuard {
-			pool: Some(self.clone()),
-			peer: peer.clone(),
-			session: s.session_pubkey,
-			valid_until,
-		};
 		Ok(Session {
 			peer, ready_at: Instant::now(), valid_until, max_body: limits.max_cosign_body_bytes,
-			guard, evidence, nonces: s.nonces,
+			evidence, nonces: s.nonces,
 		})
 	}
 
@@ -404,7 +329,6 @@ impl Pool {
 		let needed = needed.max(hint).min(self.node_limit);
 		if current.as_ref().is_some_and(|r| r.requested >= needed) { return; }
 		// If admissions grow past the first reservation, grow geometrically.
-		// Unused sessions are released best-effort via DELETE /api/v1/session/{pk} on drop.
 		let requested = if let Some(previous) = current {
 			needed.max(previous.requested.saturating_mul(2)).min(self.node_limit)
 		} else { needed };
@@ -533,7 +457,6 @@ impl Pool {
 							other => other,
 						}
 					}).await.context("cosigner session expired during signing")??;
-					s.guard.disarm();
 					ensure!(result.partial_sigs.len() == count && result.attestations.len() == outputs.len(), "wrong signing response lengths");
 					for r in result.attestations {
 						let k = XOnlyPublicKey::from_slice(&r.taproot_output_key.to_byte_array())?;
@@ -679,9 +602,6 @@ mod tests {
 	use ark::{VtxoPolicy, SECP};
 	use ark::tree::signed::VtxoTreeSpec;
 	use bitcoin::secp256k1::rand::{rngs::StdRng, SeedableRng};
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	use tokio::net::TcpListener;
-	use tokio::sync::mpsc;
 
 	#[test]
 	fn configured_signer_keys_are_reserved_at_admission() {
@@ -779,159 +699,5 @@ mod tests {
 	fn signing_margin_rejects_nearly_expired_sessions() {
 		assert_eq!(signing_margin_for_ttl(Duration::from_secs(60), Duration::from_secs(10)), Duration::from_secs(12));
 		assert_eq!(signing_margin_for_ttl(Duration::from_secs(4), Duration::from_secs(10)), Duration::from_secs(2));
-	}
-
-	async fn spawn_delete_recorder() -> (String, String, mpsc::UnboundedReceiver<(String, String, String)>) {
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		let domain = format!("127.0.0.1:{}", addr.port());
-		let url = format!("http://{domain}");
-		let (tx, rx) = mpsc::unbounded_channel();
-		tokio::spawn(async move {
-			while let Ok((mut stream, _)) = listener.accept().await {
-				let tx = tx.clone();
-				tokio::spawn(async move {
-					let mut buf = Vec::new();
-					let mut tmp = [0u8; 1024];
-					loop {
-						let n = stream.read(&mut tmp).await.unwrap_or(0);
-						if n == 0 { break; }
-						buf.extend_from_slice(&tmp[..n]);
-						if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
-					}
-					let text = String::from_utf8_lossy(&buf);
-					let mut lines = text.lines();
-					let request_line = lines.next().unwrap_or_default().to_owned();
-					let mut parts = request_line.split_whitespace();
-					let method = parts.next().unwrap_or_default().to_owned();
-					let path = parts.next().unwrap_or_default().to_owned();
-					let header = lines
-						.find_map(|l| {
-							let (k, v) = l.split_once(':')?;
-							k.eq_ignore_ascii_case(HEADER).then(|| v.trim().to_owned())
-						})
-						.unwrap_or_default();
-					let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-					let _ = tx.send((method, path, header));
-				});
-			}
-		});
-		(url, domain, rx)
-	}
-
-	fn dummy_session(
-		pool: &Arc<Pool>,
-		peer: Arc<Peer>,
-		session_pk: PublicKey,
-		valid_until: Instant,
-		cleanup: bool,
-	) -> Session {
-		let dummy_sig = schnorr::Signature::from_slice(&[1u8; 64]).unwrap();
-		let (_, nonce) = musig::nonce_pair(&Keypair::new(&SECP, &mut rand::thread_rng()));
-		let guard = SessionGuard {
-			pool: cleanup.then(|| pool.clone()),
-			peer: peer.clone(),
-			session: session_pk,
-			valid_until,
-		};
-		Session {
-			ready_at: Instant::now(),
-			valid_until,
-			max_body: 1024 * 1024,
-			guard,
-			evidence: RefreshSignerEvidence {
-				identity: peer.identity,
-				session: session_pk,
-				nonce_digest: sha256::Hash::all_zeros(),
-				identity_signature: dummy_sig,
-				session_signature: dummy_sig,
-				output_receipts: Default::default(),
-			},
-			nonces: vec![nonce],
-			peer,
-		}
-	}
-
-	#[tokio::test]
-	async fn unused_and_unselected_sessions_send_signed_delete() {
-		let key = || Keypair::new(&SECP, &mut rand::thread_rng());
-		let coordinator = key();
-		let (url0, domain0, mut rx0) = spawn_delete_recorder().await;
-		let (url1, domain1, mut rx1) = spawn_delete_recorder().await;
-		let cfg = Config {
-			minimum: 1,
-			expiry_warning_blocks: None,
-			signers: vec![
-				Endpoint { identity: key().public_key(), url: url0 },
-				Endpoint { identity: key().public_key(), url: url1 },
-			],
-		};
-		let pool = Pool::new(
-			&cfg, Network::Regtest, coordinator, &[], 2,
-			Duration::from_secs(2), Duration::from_secs(10),
-		).unwrap();
-		let live = Instant::now() + Duration::from_secs(60);
-
-		// 1. Dropping Reservations releases its live session with a verified CoordinatorSignature.
-		let dropped_pk = key().public_key();
-		{
-			let res = Reservations::default();
-			res.ready.lock().push(dummy_session(&pool, pool.peers[0].clone(), dropped_pk, live, true));
-		}
-		let (method, path, header) = tokio::time::timeout(Duration::from_secs(5), rx0.recv())
-			.await.unwrap().unwrap();
-		assert_eq!(method, "DELETE");
-		assert_eq!(path, format!("/api/v1/session/{dropped_pk}"));
-		let parsed: CoordinatorSignature = header.parse().unwrap();
-		assert_eq!(musig::pubkey_from(parsed.coordinator_pubkey), coordinator.public_key());
-		assert!(parsed.verify(&domain0, "DELETE", &path, b""));
-
-		// 2. Disarmed (already-signed) and expired sessions do not trigger DELETE.
-		{
-			let _signed = dummy_session(&pool, pool.peers[0].clone(), key().public_key(), live, false);
-			let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
-			let _expired = dummy_session(&pool, pool.peers[0].clone(), key().public_key(), expired, true);
-		}
-		assert!(tokio::time::timeout(Duration::from_millis(150), rx0.recv()).await.is_err());
-
-		// 3. select() drops unselected peers and sends DELETE only for the unselected session.
-		let pk0 = key().public_key();
-		let pk1 = key().public_key();
-		let res = Reservations::default();
-		{
-			let mut ready = res.ready.lock();
-			ready.push(dummy_session(&pool, pool.peers[0].clone(), pk0, live, true));
-			ready.push(dummy_session(&pool, pool.peers[1].clone(), pk1, live, true));
-		}
-		let leaves = [
-			VtxoLeafSpec {
-				vtxo: VtxoRequest { policy: VtxoPolicy::new_pubkey(key().public_key()), amount: Amount::from_sat(10_000) },
-				cosign_pubkey: None, unlock_hash: sha256::Hash::all_zeros(),
-			},
-			VtxoLeafSpec {
-				vtxo: VtxoRequest { policy: VtxoPolicy::new_pubkey(key().public_key()), amount: Amount::from_sat(10_000) },
-				cosign_pubkey: None, unlock_hash: sha256::Hash::all_zeros(),
-			},
-		];
-		let mut selected = pool.select(res, Instant::now(), HashSet::new(), leaves.iter()).unwrap();
-		assert_eq!(selected.len(), 1);
-		let chosen = selected[0].evidence.session;
-		let (unselected_pk, expected_domain, rx) = if chosen == pk0 {
-			(pk1, &domain1, &mut rx1)
-		} else {
-			(pk0, &domain0, &mut rx0)
-		};
-		let (method, path, header) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-			.await.unwrap().unwrap();
-		assert_eq!(method, "DELETE");
-		assert_eq!(path, format!("/api/v1/session/{unselected_pk}"));
-		let parsed: CoordinatorSignature = header.parse().unwrap();
-		assert!(parsed.verify(expected_domain, "DELETE", &path, b""));
-
-		// Disarm the selected session (simulating successful cosign) and verify no DELETE fires.
-		selected[0].guard.disarm();
-		drop(selected);
-		assert!(tokio::time::timeout(Duration::from_millis(150), rx0.recv()).await.is_err());
-		assert!(tokio::time::timeout(Duration::from_millis(150), rx1.recv()).await.is_err());
 	}
 }
