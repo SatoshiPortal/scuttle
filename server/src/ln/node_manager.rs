@@ -46,11 +46,10 @@ use tracing::{debug, error, info, trace, warn};
 use ark::VtxoId;
 use ark::lightning::{Bolt12Invoice, Bolt12InvoiceExt, Invoice, Offer, PaymentHash, PaymentStatus, Preimage};
 use ark::mailbox::MailboxIdentifier;
-use ark::vtxo::policy::check_block_delta;
 use uuid::Uuid;
 
 use crate::Server;
-use crate::error::ContextExt;
+use crate::error::{ContextExt, ExpiryPayoutRefusal};
 use crate::ln::cln::{ClnNodeInfo, ClnNodeOnlineState, NodeHandle};
 use crate::ln::cln::hold::ClnHoldConfig;
 use crate::ln::cln::xpay::ClnXpayConfig;
@@ -237,7 +236,7 @@ impl LightningManager {
 
 		debug!("Sending payment to CLN for invoice: {}", invoice);
 
-		self.start_payment(
+		if let Err(e) = self.start_payment(
 			Box::new(invoice.clone()),
 			payment_amount,
 			max_routing_fee,
@@ -248,9 +247,25 @@ impl LightningManager {
 			attempt_block_height,
 			retry_for,
 			intent_id.as_deref(),
-		).await?;
+		).await {
+			// The guard refused the source before any attempt was stored, so
+			// no payment status can tell the client. It gets the error.
+			if e.is::<ExpiryPayoutRefusal>() {
+				return Err(e);
+			}
+			// The attempt is already recorded as failed and the client sees the
+			// failure via CheckLightningPayment. Benign races (someone else paid
+			// or canceled the invoice first) surface as PayInvoiceRace and
+			// deserve a warn; anything else is a genuine server fault.
+			if e.downcast_ref::<PayInvoiceRace>().is_some() {
+				warn!("Bolt11 payment attempt superseded for invoice: {:#}", e);
+			} else {
+				error!("Error sending bolt11 payment for invoice: {:#}", e);
+			}
+		} else {
+			debug!("Bolt11 invoice sent for payment");
+		}
 
-		debug!("Bolt11 invoice sent for payment");
 		Ok(())
 	}
 
@@ -294,6 +309,7 @@ impl LightningManager {
 		// initiation. A subscription registered only after this point does
 		// NOT make the attempt a self-payment.
 		let sub = self.db.read(async |t| t.get_htlc_subscription_by_payment_hash(payment_hash).await).await?;
+		let lightning_htlc_subscription_id = sub.as_ref().map(|s| s.id);
 
 		// Read here, while we are still on the user's RPC task: every later
 		// status transition of this attempt is emitted by the xpay monitor,
@@ -305,31 +321,12 @@ impl LightningManager {
 		// cln_xpay next to the attempt. An intra-Ark payment never calls xpay
 		// and gets no row. The deadlines are computed here, before anything is
 		// stored, so a payment we cannot make leaves nothing behind.
-		let new_xpay = if let Some(sub) = &sub {
-			let min_cltv = check_block_delta(sub.invoice.min_final_cltv_expiry_delta())
-				.context("invoice min_final_cltv_expiry_delta out of range")?;
-			let tip_height = attempt_block_height.max(BlockHeight::new(tip));
-			let min_invoice_expiry = tip_height
-				.checked_add(min_cltv)
-				.map(|h| h.saturating_sub(BlockDelta::new(1)))
-				.context("required min htlc expiry overflows BlockHeight")?;
-			let min_delta_expiry = tip_height
-				.checked_add(self.htlc_expiry_delta)
-				.context("tip + htlc_expiry_delta overflows BlockHeight")?;
-			let required = min_invoice_expiry.max(min_delta_expiry);
-			if htlc_send_expiry_height < required {
-				return badarg!(
-					"HTLC expiry height {} is too soon for intra-Ark payment (need at least {})",
-					htlc_send_expiry_height, required,
-				);
-			}
-			None
-		} else {
+		let new_xpay = if sub.is_none() {
 			// NB: we don't want a lightning payment to take more time than the
 			// htlc-send expiry leaves us with.
 			let max_cltv_expiry_delta = htlc_send_expiry_height
 				.checked_blocks_since(BlockHeight::new(tip) + self.htlc_expiry_delta)
-				.badarg("HTLC expiry height is too soon to perform a lightning payment")?;
+				.context("HTLC expiry height is too soon to perform a lightning payment")?;
 			let max_cltv_expiry_delta = BlockDelta::try_from(max_cltv_expiry_delta)
 				.unwrap_or(BlockDelta::MAX);
 
@@ -352,79 +349,19 @@ impl LightningManager {
 				user_fee_msat: Some(user_fee.to_msat()),
 				user_agent: user_agent.as_deref().map(str::to_string),
 			}))
+		} else {
+			None
 		};
 
-		// For an intra-Ark payment, promote the receive subscription `Created -> Accepted`
-		// atomically inside the same write transaction that inserts the attempt so a crash
-		// can never leave an open self-payment attempt next to an unpromoted hold invoice.
-		let mut intra_ark_refusal: Option<(anyhow::Error, bool)> = None;
 		let attempt_id = self.db.write(async |t| {
 			t.guard_new_lightning_inputs(htlc_vtxo_ids).await?;
-			t.ensure_not_settled(payment_hash).await?;
-
-			let linked_sub_id = if let Some(sub) = &sub {
-				let res = match validate_intra_ark_payment(sub, &invoice, amount) {
-					Ok(()) => {
-						let promoted = sub.status == LightningHtlcSubscriptionStatus::Created
-							&& t.store_lightning_htlc_subscription_status(
-								sub.id,
-								LightningHtlcSubscriptionStatus::Accepted,
-								Some(htlc_send_expiry_height),
-								Some(LightningHtlcSubscriptionStatus::Created),
-							).await?;
-						if promoted {
-							Ok(())
-						} else {
-							let current = t.get_htlc_subscription_by_id(sub.id).await?
-								.context("htlc subscription disappeared")?
-								.status;
-							let err: anyhow::Error = match current {
-								LightningHtlcSubscriptionStatus::Accepted
-									| LightningHtlcSubscriptionStatus::HtlcsReady
-									| LightningHtlcSubscriptionStatus::Settled
-								=> PayInvoiceRace::AlreadyBeingPaid(current).into(),
-								LightningHtlcSubscriptionStatus::Canceled => PayInvoiceRace::Canceled.into(),
-								LightningHtlcSubscriptionStatus::Created => anyhow!(
-									"htlc subscription {} is Created but was not promoted", sub.id,
-								),
-							};
-							Err(err)
-						}
-					},
-					Err(e) => Err(e),
-				};
-				match res {
-					Ok(()) => Some(sub.id),
-					Err(e) => {
-						let is_race = e.downcast_ref::<PayInvoiceRace>().is_some();
-						let err_str = e.to_string();
-						// Record an unlinked Failed attempt directly in one INSERT
-						// (no UPDATE in the same tx, avoiding the updated_at trigger)
-						// so the client sees the failure via CheckLightningPayment and
-						// can revoke its HTLCs without affecting the receive subscription.
-						// If another sender already has an open attempt on this hash,
-						// store_lightning_payment_start returns badarg! so we abort
-						// without shadowing the active attempt.
-						let attempt_id = t.store_failed_lightning_payment_attempt(
-							node.id, &invoice, amount, sender_mailbox_id, htlc_vtxo_ids,
-							attempt_block_height, user_fee, user_agent.as_deref(),
-							retry_for, intent_id, &err_str,
-						).await?;
-						intra_ark_refusal = Some((e, is_race));
-						return Ok(attempt_id);
-					},
-				}
-			} else {
-				None
-			};
-
 			let attempt_id = t.store_lightning_payment_start(
 				node.id, &invoice, amount, sender_mailbox_id, htlc_vtxo_ids,
-				linked_sub_id,
+				lightning_htlc_subscription_id,
 				attempt_block_height, user_fee, user_agent.as_deref(), retry_for,
 				// An intra-Ark payment short-circuits before xpay, so no
 				// routing budget is ever authorised for it.
-				linked_sub_id.is_none().then_some(max_routing_fee),
+				lightning_htlc_subscription_id.is_none().then_some(max_routing_fee),
 				intent_id,
 			).await?;
 			// Same transaction as the attempt: the attempt check above is what
@@ -436,37 +373,44 @@ impl LightningManager {
 			Ok(attempt_id)
 		}).await?;
 
-		if let Some((e, is_race)) = intra_ark_refusal {
-			let err_str = e.to_string();
-			trace!("Failed to promote intra-Ark subscription: {e:#}");
-			if is_race {
-				warn!("Bolt11 payment attempt superseded for invoice: {:#}", e);
-			} else {
-				error!("Error sending bolt11 payment for invoice: {:#}", e);
-			}
-			let _ = self.payment_update_tx.send(payment_hash);
-			let failure = crate::ln::LightningFailureKind::classify(Some(&err_str));
-			self.payment_handler()
-				.post_lightning_send_finished(attempt_id, payment_hash, None, Some(failure))
-				.await;
-			telemetry::add_lightning_payment(
-				node.id,
-				amount.to_msat(),
-				telemetry::LightningPaymentMetricStatus::Failed,
-				telemetry::LightningDirection::Send,
-				false,
-				user_agent.as_deref(),
-				None,
-				None,
-			);
-			return Ok(());
-		}
-
-		// If there is an existing subscription, it was promoted atomically above;
-		// finish post-commit notifications and cancel its CLN hold invoice.
+		// If there is an existing subscription, it's an intra-Ark lightning
+		// payment so we can directly mark it as accepted, then skip cln payment.
 		if let Some(sub) = sub {
-			trace!("Notifying receiver and cancelling CLN hold for intra-Ark payment {payment_hash}");
-			self.finish_intra_ark_accepted(sub).await;
+			trace!("Updating subscription status for intra-Ark lightning payment with payment hash {payment_hash}");
+
+			// This subscription read is what routes us down the intra-Ark path,
+			// so it is also where the sender's side has to be validated against
+			// it: `initiate_lightning_payment` checks the same thing, but a
+			// receive registered after that check would otherwise land here
+			// unvalidated and be paid out of our vtxopool.
+			// `refused` is whether the receive was left unpromoted. Any other
+			// error may have promoted it and must keep the link: revoking then
+			// has to see the receive and refuse while HTLC-recvs are granted.
+			let res = match validate_intra_ark_payment(&sub, &invoice, amount) {
+				Ok(()) => self.set_created_subscription_to_accepted(sub, htlc_send_expiry_height).await
+					.map_err(|e| {
+						let refused = e.downcast_ref::<PayInvoiceRace>().is_some();
+						(e, refused)
+					}),
+				Err(e) => Err((e, true)),
+			};
+			if let Err((e, refused)) = res {
+				trace!("Failed to update subscription status: {e:#}");
+				let payment_attempt = self.db
+					.read(async |t| t.get_open_lightning_payment_attempt_by_payment_hash(payment_hash).await).await?
+					.expect("we inserted a payment attempt");
+
+				// A refused payment never funded the receive, so revoking it must
+				// not cancel the receive.
+				let payment_handler = self.payment_handler();
+				if refused {
+					payment_handler.fail_refused_payment_attempt(&payment_attempt, Some(&e.to_string())).await?;
+				} else {
+					payment_handler.fail_payment_attempt(&payment_attempt, Some(&e.to_string())).await?;
+				}
+				return Err(e);
+			}
+
 			return Ok(());
 		}
 
@@ -496,13 +440,48 @@ impl LightningManager {
 		Ok(())
 	}
 
-	/// Post-commit follow-up for an intra-Ark subscription already promoted to
-	/// Accepted: wake waiters, notify the receiver mailbox, and cancel the
-	/// CLN hold invoice so inbound LN HTLCs cannot also lock against it.
-	async fn finish_intra_ark_accepted(
+	/// Promote a Created hold-invoice subscription to Accepted for an
+	/// intra-Ark payment, cancel the locked hold HTLCs on the receiving
+	/// node, and notify the receiver to come online.
+	async fn set_created_subscription_to_accepted(
 		&self,
 		subscription: LightningHtlcSubscription,
-	) {
+		htlc_send_expiry_height: BlockHeight,
+	) -> anyhow::Result<()> {
+		// `subscription` is a snapshot read without a lock, so its status can be
+		// stale. The promotion is guarded on `Created` in the same statement, and
+		// when it does not apply we re-read to report the race instead of acting
+		// on what we thought we saw.
+		let promoted = subscription.status == LightningHtlcSubscriptionStatus::Created
+			&& self.db.write(async |t| t.store_lightning_htlc_subscription_status(
+				subscription.id,
+				LightningHtlcSubscriptionStatus::Accepted,
+				Some(htlc_send_expiry_height),
+				Some(LightningHtlcSubscriptionStatus::Created),
+			).await).await?;
+
+		if !promoted {
+			let current = self.db
+				.read(async |t| t.get_htlc_subscription_by_id(subscription.id).await).await?
+				.context("htlc subscription disappeared")?
+				.status;
+			return Err(match current {
+				// Someone already paid the invoice (external LN acceptance or a
+				// prior initiate). Not an internal fault; the attempt is failed
+				// so the client can revoke its HTLC VTXOs.
+				LightningHtlcSubscriptionStatus::Accepted
+					| LightningHtlcSubscriptionStatus::HtlcsReady
+					| LightningHtlcSubscriptionStatus::Settled
+				=> PayInvoiceRace::AlreadyBeingPaid(current).into(),
+				LightningHtlcSubscriptionStatus::Canceled => PayInvoiceRace::Canceled.into(),
+				// The guarded update applies to every Created row, so this is
+				// unreachable unless the guard itself is wrong.
+				LightningHtlcSubscriptionStatus::Created => anyhow!(
+					"htlc subscription {} is Created but was not promoted", subscription.id,
+				),
+			});
+		}
+
 		let payment_hash = PaymentHash::from(&subscription.invoice);
 		// Wake check_lightning_receive so the client sees Accepted.
 		let _ = self.payment_update_tx.send(payment_hash);
@@ -554,6 +533,8 @@ impl LightningManager {
 				);
 			},
 		}
+
+		Ok(())
 	}
 
 	/// Gets the current payment status for a given payment hash.
@@ -685,7 +666,6 @@ impl LightningManager {
 		};
 
 		let stored = self.db.write(async |t| {
-			t.ensure_not_settled(payment_hash).await?;
 			t.store_generated_lightning_receive(
 				node.id, &invoice, amount.to_msat(), receiver_mailbox_id.as_ref(),
 				claim_pubkey, user_agent.as_deref(),
@@ -723,25 +703,22 @@ impl LightningManager {
 			.read(async |t| t.get_htlc_subscription_by_id(subscription_id).await).await?
 			.expect("can only settle known invoice");
 
-		// If a non-failed self-payment attempt exists for this subscription, it is an
-		// intra-Ark lightning payment: mark it succeeded if still open, then skip
-		// hold invoice settlement (also safe on replay after a crash before step 2).
-		let attempt = self.db.read(async |t|
-			t.get_lightning_payment_attempt_by_subscription_id(subscription_id).await
-		).await?.filter(|attempt| attempt.is_self_payment());
+		// If an open self-payment attempt exists for the payment hash, it is an
+		// intra-Ark lightning payment so we can mark it as succeeded,
+		// then skip hold invoice settlement.
+		let attempt = self.db.read(async |t| t.get_open_lightning_payment_attempt_by_payment_hash(payment_hash).await).await?
+			.filter(|attempt| attempt.is_self_payment());
 		let is_self_payment = attempt.is_some();
 		if let Some(attempt) = attempt {
-			if attempt.status != LightningPaymentStatus::Succeeded {
-				// NB: the xpay reconciliation loop may also post the mailbox notification
-				// for the same payment hash. The DB insert is idempotent (ON CONFLICT DO NOTHING).
-				self.payment_handler().process_payment_attempt(
-					&self.settler, &attempt,
-					LightningPaymentStatus::Succeeded,
-					None,
-					None,
-					Some(preimage),
-				).await?;
-			}
+			// NB: the xpay reconciliation loop may also post the mailbox notification
+			// for the same payment hash. The DB insert is idempotent (ON CONFLICT DO NOTHING).
+			self.payment_handler().process_payment_attempt(
+				&self.settler, &attempt,
+				LightningPaymentStatus::Succeeded,
+				None,
+				None,
+				Some(preimage),
+			).await?;
 		} else {
 			// Settle the hold invoice on the node that created the
 			// subscription - that's where the HTLCs are locked. The user has
@@ -755,24 +732,12 @@ impl LightningManager {
 			}).await {
 				// An earlier call can have settled the invoice and then
 				// failed to store it, so a retry finds the HTLCs already
-				// gone. Distinguish Paid (already settled) from Cancelled
-				// (terminal failure: refuse claim, mirror cln_hold, and let
-				// HoldSettler advance instead of deadlocking server-wide).
-				let invoice_str = htlc_subscription.invoice.to_string();
-				let state = hold_invoice_state(&mut hold_client, payment_hash, &invoice_str).await
+				// gone. That is the outcome we wanted, not a failure.
+				let paid = is_hold_invoice_paid(&mut hold_client, payment_hash).await
 					.with_context(|| format!(
 						"hold settle failed ({}) and the invoice state is unknown", err,
 					))?;
-				if state == Some(hold_plugin::InvoiceState::Cancelled as i32) {
-					let node_id = htlc_subscription.lightning_node_id;
-					if let Err(e) = self.db.write(async |t| hold_db::transition_open_hold(
-						&**t, node_id, payment_hash, HoldTransition::Cancelled,
-					).await).await {
-						warn!("Failed to mirror cancelled cln_hold row for {}: {:#}", payment_hash, e);
-					}
-					return Err(HoldInvoiceCancelled(payment_hash).into());
-				}
-				if state != Some(hold_plugin::InvoiceState::Paid as i32) {
+				if !paid {
 					return Err(err.into());
 				}
 				debug!("Hold invoice for {} was already settled", payment_hash);
@@ -908,46 +873,22 @@ async fn run_hold_settler(
 	error!("Hold settler exited: hold invoices will no longer be settled automatically");
 }
 
-/// Terminal failure returned when CLN already cancelled the hold invoice.
-/// Cooperative claims refuse to release the grant, while `HoldSettler` logs
-/// and advances instead of stalling every subsequent settlement server-wide.
-#[derive(Debug, thiserror::Error)]
-#[error("hold invoice for {0} was cancelled on CLN")]
-pub(crate) struct HoldInvoiceCancelled(pub PaymentHash);
-
-/// Query the hold plugin for the current state of `invoice` (under `payment_hash`).
+/// Whether the hold plugin already holds a paid invoice for `payment_hash`.
 ///
-/// Matches the exact invoice string when present and prioritizes live/paid
-/// states (`Paid` > `Accepted` > `Unpaid` > `Cancelled`) so an older cancelled
-/// entry for the same payment hash can never shadow a live invoice.
-pub(super) async fn hold_invoice_state(
+/// Used to tell a settlement that lost a race from one that genuinely
+/// failed: the plugin refuses a settle with "no HTLCs to settle" both when
+/// the invoice was already settled and when the HTLCs are gone for good.
+async fn is_hold_invoice_paid(
 	hold_client: &mut hold_plugin::hold_client::HoldClient<tonic::transport::Channel>,
 	payment_hash: PaymentHash,
-	invoice: &str,
-) -> anyhow::Result<Option<i32>> {
+) -> anyhow::Result<bool> {
 	let res = hold_client.list(hold_plugin::ListRequest {
 		constraint: Some(hold_plugin::list_request::Constraint::PaymentHash(
 			payment_hash.to_byte_array().to_vec(),
 		)),
 	}).await?.into_inner();
 
-	let matching = res.invoices.iter().filter(|i| i.invoice == invoice).collect::<Vec<_>>();
-	let candidates = if matching.is_empty() {
-		res.invoices.iter().collect::<Vec<_>>()
-	} else {
-		matching
-	};
-	for state in [
-		hold_plugin::InvoiceState::Paid as i32,
-		hold_plugin::InvoiceState::Accepted as i32,
-		hold_plugin::InvoiceState::Unpaid as i32,
-		hold_plugin::InvoiceState::Cancelled as i32,
-	] {
-		if candidates.iter().any(|i| i.state == state) {
-			return Ok(Some(state));
-		}
-	}
-	Ok(candidates.first().map(|i| i.state))
+	Ok(res.invoices.iter().any(|i| i.state == hold_plugin::InvoiceState::Paid as i32))
 }
 
 /// Try to settle a single hold invoice. Returns true if the entry was
@@ -983,10 +924,6 @@ async fn try_settle_hold_invoice(
 	}
 
 	if let Err(e) = srv.lightning_manager.settle_invoice(sub.id, preimage).await {
-		if e.downcast_ref::<HoldInvoiceCancelled>().is_some() {
-			error!("Hold invoice for {} was cancelled on CLN; advancing HoldSettler: {:#}", payment_hash, e);
-			return true;
-		}
 		warn!("Hold invoice settlement failed for {}, will retry: {:#}", payment_hash, e);
 		return false;
 	}
