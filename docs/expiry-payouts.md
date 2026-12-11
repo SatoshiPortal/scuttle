@@ -136,8 +136,10 @@ An arkoor address carries a blinded mailbox. The server unblinds it with the
 key of the output and records the result as the owner mailbox of the output.
 The sender chooses the address, so the address alone does not prove who owns
 the mailbox. A wallet credits a received VTXO only when the server reports it
-spendable and bound to the mailbox of the wallet. A received VTXO bound to
-another wallet's mailbox is marked lost immediately and never credited.
+spendable and bound to the mailbox of the wallet. A received VTXO that the
+server reports bound to another wallet's mailbox stays held: the wallet does not
+credit or show it, credits the other VTXOs of the same payment, and credits the
+held one if the server later reports it bound to the wallet's mailbox.
 
 The bitcoin of a payout arrives at `tr(M)`, not in the Ark balance. Watch that
 output with an on-chain wallet. `Wallet::payout_script` returns it.

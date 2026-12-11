@@ -91,7 +91,7 @@ impl Verdict {
 }
 
 impl Wallet {
-	/// Look up already verified evidence. Evaluating a new trust policy does not require a network call.
+	/// Look up the stored verifications. Evaluating a new trust policy does not require a network call.
 	pub async fn refresh_cosigner_verdicts(&self, ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verdict>> {
 		let policy = self.config().refresh_cosigners.as_ref();
 		if ids.is_empty() { return Ok(HashMap::new()); }
