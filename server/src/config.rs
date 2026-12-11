@@ -717,6 +717,9 @@ impl Config {
 		if self.fees.expiry_payout.is_some() && !self.expiry_payouts {
 			bail!("Invalid configuration: fees.expiry_payout requires expiry_payouts");
 		}
+		if self.expiry_payouts && self.allow_expired_arkoor {
+			bail!("Invalid configuration: allow_expired_arkoor cannot be enabled with expiry_payouts");
+		}
 
 		// At 0 the wallet trusts every unconfirmed tx, including deposits
 		// from third parties, so coin selection would spend outputs that
@@ -1202,6 +1205,10 @@ mod test {
 
 		cfg.expiry_payouts = true;
 		cfg.validate().expect("an expiry payout fee in expiry payout mode is valid");
+
+		cfg.allow_expired_arkoor = true;
+		let err = cfg.validate().expect_err("allow_expired_arkoor must be rejected with expiry_payouts");
+		assert!(err.to_string().contains("allow_expired_arkoor"), "{}", err);
 	}
 
 	#[test]
