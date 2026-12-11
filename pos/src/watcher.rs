@@ -99,8 +99,6 @@ async fn run_final_onchain_once(app: &Arc<App>) -> anyhow::Result<()> {
 		FROM sale_payment p
 		JOIN sale s ON s.id = p.sale_id
 		WHERE p.rail = 'onchain' AND s.state IN ('paid', 'expired', 'canceled')
-			AND NOT (s.state = 'paid' AND s.paid_rail = 'onchain'
-				AND s.paid_at > NOW() - INTERVAL '1 hour')
 			AND s.expires_at > NOW() - make_interval(secs => $1)
 		ORDER BY p.id
 	", &[&(app.cfg.sales.watch_secs as f64)]).await?;
@@ -110,16 +108,7 @@ async fn run_final_onchain_once(app: &Arc<App>) -> anyhow::Result<()> {
 		.map(|p| async move {
 			let _lock = app.sale_lock(p.sale_id).lock_owned().await;
 			let result = match observe(app, &p).await {
-				Ok(Seen::Change(obs)) => {
-					// Never let a downward confirmed regression on a >1h final
-					// sale wipe stored txids, double-count pending_sat, or churn
-					// updated_at.
-					if (obs.received.to_sat() as i64) < p.received_sat {
-						Ok(false)
-					} else {
-						record(app, &p, &obs, false).await
-					}
-				},
+				Ok(Seen::Change(obs)) => record(app, &p, &obs).await,
 				Ok(Seen::Arriving | Seen::Nothing) => Ok(false),
 				Err(e) => Err(e),
 			};
@@ -165,7 +154,7 @@ pub async fn run_once(app: &Arc<App>, mut pass: Pass) -> anyhow::Result<()> {
 		.map(|p| async move {
 			let _lock = app.sale_lock(p.sale_id).lock_owned().await;
 			let result = match observe(app, &p).await {
-				Ok(Seen::Change(obs)) => record(app, &p, &obs, true).await.map(|changed| (changed, false)),
+				Ok(Seen::Change(obs)) => record(app, &p, &obs).await.map(|changed| (changed, false)),
 				Ok(Seen::Arriving) => Ok((false, true)),
 				Ok(Seen::Nothing) => Ok((false, false)),
 				Err(e) => Err(e),
@@ -207,11 +196,7 @@ async fn watched_payments(app: &App, pass: Pass) -> anyhow::Result<(PgTimestamp,
 		JOIN sale s ON s.id = p.sale_id
 		WHERE (p.rail = 'lightning' AND p.settled_at IS NULL
 				AND s.expires_at > NOW() - make_interval(secs => $1))
-			OR (p.rail = 'onchain' AND $2 AND (
-				s.state IN ('open', 'in-progress')
-				OR (s.state = 'paid' AND s.paid_rail = 'onchain'
-					AND s.paid_at > NOW() - INTERVAL '1 hour')
-			))
+			OR (p.rail = 'onchain' AND $2 AND s.state IN ('open', 'in-progress'))
 		ORDER BY s.device_id IS NULL, p.id
 	", &[&(app.cfg.sales.watch_secs as f64), &pass.live_onchain]).await?;
 	Ok((observed_at, rows.iter().map(WatchedPayment::from_row).collect()))
@@ -269,12 +254,10 @@ async fn observe(app: &App, p: &WatchedPayment) -> anyhow::Result<Seen> {
 /// The state a sale moves to after an observation, if it changes.
 pub fn next_state(
 	state: SaleState,
-	paid_rail: Option<Rail>,
 	amount_sat: i64,
 	rail: Rail,
 	obs: &Observation,
 	expired: bool,
-	allow_rollback: bool,
 ) -> Option<SaleState> {
 	let received = obs.received.to_sat() as i64;
 	let pending = obs.pending.to_sat() as i64;
@@ -286,21 +269,6 @@ pub fn next_state(
 			(payable && obs.settled && received >= amount_sat).then_some(SaleState::Paid)
 		},
 		Rail::Onchain => {
-			if state == SaleState::Paid {
-				// A 1-block reorg can unconfirm an on-chain payment that marked
-				// the sale paid. Roll back truthfully only within the live
-				// shallow window, never during the 7-day final sweep.
-				if !allow_rollback || paid_rail != Some(Rail::Onchain) || received >= amount_sat {
-					return None;
-				}
-				return Some(if received + pending >= amount_sat {
-					SaleState::InProgress
-				} else if expired {
-					SaleState::Expired
-				} else {
-					SaleState::Open
-				});
-			}
 			if !state.is_live() {
 				return None;
 			}
@@ -320,35 +288,27 @@ pub fn next_state(
 
 /// Stores an observation and moves the sale on. Returns whether a sale
 /// changed state.
-async fn record(
-	app: &Arc<App>,
-	p: &WatchedPayment,
-	obs: &Observation,
-	allow_rollback: bool,
-) -> anyhow::Result<bool> {
+async fn record(app: &Arc<App>, p: &WatchedPayment, obs: &Observation) -> anyhow::Result<bool> {
 	let mut conn = app.db.conn().await?;
 	let tx = conn.transaction().await?;
 
 	// Lock the sale, so two payments cannot both mark it paid.
 	let row = tx.query_one(
-		"SELECT state, paid_rail, amount_sat, expires_at < NOW() AS expired FROM sale WHERE id = $1 FOR UPDATE",
+		"SELECT state, amount_sat, expires_at < NOW() AS expired FROM sale WHERE id = $1 FOR UPDATE",
 		&[&p.sale_id],
 	).await?;
 	let state: SaleState = row.get("state");
-	let paid_rail: Option<Rail> = row.get("paid_rail");
 	let amount_sat: i64 = row.get("amount_sat");
 	let expired: bool = row.get("expired");
 
 	tx.execute("
-		UPDATE sale_payment SET
-			received_sat = CASE WHEN $6 THEN $2 ELSE GREATEST(received_sat, $2) END,
-			pending_sat = CASE WHEN $6 OR $2 >= received_sat THEN $3 ELSE pending_sat END,
+		UPDATE sale_payment SET received_sat = $2, pending_sat = $3,
 			settled_at = CASE WHEN $4 THEN coalesce(settled_at, NOW()) ELSE settled_at END,
-			txids = CASE WHEN $6 OR $2 >= received_sat THEN coalesce($5, txids) ELSE txids END
+			txids = coalesce($5, txids)
 		WHERE id = $1
 	", &[
 		&p.payment_id, &(obs.received.to_sat() as i64), &(obs.pending.to_sat() as i64),
-		&obs.settled, &obs.txids, &allow_rollback,
+		&obs.settled, &obs.txids,
 	]).await?;
 	tx.execute("
 		UPDATE sale SET received_sat = (
@@ -356,60 +316,15 @@ async fn record(
 		), updated_at = NOW() WHERE id = $1
 	", &[&p.sale_id]).await?;
 
-	let mut next = next_state(state, paid_rail, amount_sat, p.rail, obs, expired, allow_rollback);
-	// If an on-chain payment reorged out after Lightning already delivered the
-	// full amount on the same sale, keep it paid under Lightning.
-	let mut promote_lightning = false;
-	if state == SaleState::Paid && paid_rail == Some(Rail::Onchain) && next.is_some() {
-		let ln_paid: bool = tx.query_one(
-			"SELECT coalesce(sum(received_sat), 0) >= $2 FROM sale_payment WHERE sale_id = $1 AND rail = 'lightning'",
-			&[&p.sale_id, &amount_sat],
-		).await?.get(0);
-		if ln_paid {
-			next = None;
-			promote_lightning = true;
-		}
-	}
-	if !promote_lightning && next == Some(SaleState::Open) {
-		// Once the forwarding Lightning invoice was canceled or expired,
-		// reopening the sale would present a dead Lightning QR; expire it so
-		// staff start a fresh sale instead.
-		let ln_settled: bool = tx.query_one(
-			"SELECT EXISTS(SELECT 1 FROM sale_payment WHERE sale_id = $1 AND rail = 'lightning' AND settled_at IS NOT NULL)",
-			&[&p.sale_id],
-		).await?.get(0);
-		if ln_settled {
-			next = Some(SaleState::Expired);
-		}
-	}
-	if !promote_lightning
-		&& next.is_none()
-		&& state == SaleState::Open
-		&& p.rail == Rail::Lightning
-		&& obs.settled
-		&& obs.received == Amount::ZERO
-	{
-		// A Lightning-only sale whose invoice is gone (canceled or expired
-		// unpaid in barkd) can never be paid; expire it immediately.
-		let has_onchain: bool = tx.query_one(
-			"SELECT EXISTS(SELECT 1 FROM sale_payment WHERE sale_id = $1 AND rail = 'onchain')",
-			&[&p.sale_id],
-		).await?.get(0);
-		if !has_onchain {
-			next = Some(SaleState::Expired);
-		}
-	}
-	if promote_lightning {
-		tx.execute("UPDATE sale SET paid_rail = 'lightning' WHERE id = $1", &[&p.sale_id]).await?;
-	} else if let Some(next) = next {
+	let next = next_state(state, amount_sat, p.rail, obs, expired);
+	if let Some(next) = next {
 		let paid = next == SaleState::Paid;
-		let cleared = state == SaleState::Paid && !paid;
 		tx.execute("
 			UPDATE sale SET state = $2,
-				paid_rail = CASE WHEN $3 THEN $4 WHEN $5 THEN NULL ELSE paid_rail END,
-				paid_at = CASE WHEN $3 THEN NOW() WHEN $5 THEN NULL ELSE paid_at END
+				paid_rail = CASE WHEN $3 THEN $4 ELSE paid_rail END,
+				paid_at = CASE WHEN $3 THEN NOW() ELSE paid_at END
 			WHERE id = $1
-		", &[&p.sale_id, &next, &paid, &p.rail, &cleared]).await?;
+		", &[&p.sale_id, &next, &paid, &p.rail]).await?;
 	}
 	tx.commit().await?;
 
@@ -422,13 +337,8 @@ async fn record(
 				cancel_forward_invoice(&app, sale_id).await;
 			});
 		}
-	} else if let Some(rolled_back) = next.filter(|&n| state == SaleState::Paid && n != SaleState::Paid) {
-		tracing::warn!(
-			"sale {} rolled back from paid to {} after on-chain reorg",
-			p.sale_public_id, rolled_back,
-		);
 	}
-	Ok(next.is_some() || promote_lightning)
+	Ok(next.is_some())
 }
 
 /// Cancels the forwarding invoice of a sale paid by another rail, so a
@@ -480,7 +390,7 @@ pub async fn settle_canceled(app: &App, payment_id: i64) -> anyhow::Result<()> {
 /// hold `app.sale_lock(p.sale_id)`. Returns whether the sale changed state.
 pub async fn check_now_locked(app: &Arc<App>, p: &WatchedPayment) -> anyhow::Result<bool> {
 	match observe(app, p).await? {
-		Seen::Change(obs) => record(app, p, &obs, true).await,
+		Seen::Change(obs) => record(app, p, &obs).await,
 		Seen::Nothing | Seen::Arriving => Ok(false),
 	}
 }
@@ -488,7 +398,7 @@ pub async fn check_now_locked(app: &Arc<App>, p: &WatchedPayment) -> anyhow::Res
 /// Records an already-observed payment state. Caller must already hold
 /// `app.sale_lock(p.sale_id)`. Returns whether the sale changed state.
 pub async fn record_locked(app: &Arc<App>, p: &WatchedPayment, obs: &Observation) -> anyhow::Result<bool> {
-	record(app, p, obs, true).await
+	record(app, p, obs).await
 }
 
 /// Expires open sales that were already past their expiry at `observed_at`,
@@ -531,38 +441,29 @@ mod test {
 	fn state_transitions() {
 		use SaleState::*;
 		// Lightning pays on delivery of the full amount.
-		assert_eq!(next_state(Open, None, 1000, Rail::Lightning, &obs(1000, 0, true), false, true), Some(Paid));
-		assert_eq!(next_state(Open, None, 1000, Rail::Lightning, &obs(1200, 0, true), false, true), Some(Paid));
-		assert_eq!(next_state(Open, None, 1000, Rail::Lightning, &obs(0, 0, true), false, true), None);
+		assert_eq!(next_state(Open, 1000, Rail::Lightning, &obs(1000, 0, true), false), Some(Paid));
+		assert_eq!(next_state(Open, 1000, Rail::Lightning, &obs(1200, 0, true), false), Some(Paid));
+		assert_eq!(next_state(Open, 1000, Rail::Lightning, &obs(0, 0, true), false), None);
 		// Its invoice expired with the sale, so a delivery seen after expiry,
 		// as after a posd outage, still pays it.
-		assert_eq!(next_state(Expired, None, 1000, Rail::Lightning, &obs(1000, 0, true), true, true), Some(Paid));
+		assert_eq!(next_state(Expired, 1000, Rail::Lightning, &obs(1000, 0, true), true), Some(Paid));
 		// Paid and canceled sales stay so: the payment counts as excess.
-		assert_eq!(next_state(Paid, Some(Rail::Lightning), 1000, Rail::Lightning, &obs(1000, 0, true), false, true), None);
-		assert_eq!(next_state(Canceled, None, 1000, Rail::Lightning, &obs(1000, 0, true), false, true), None);
+		assert_eq!(next_state(Paid, 1000, Rail::Lightning, &obs(1000, 0, true), false), None);
+		assert_eq!(next_state(Canceled, 1000, Rail::Lightning, &obs(1000, 0, true), false), None);
 		// A late on-chain payment to an expired sale counts as excess.
-		assert_eq!(next_state(Expired, None, 1000, Rail::Onchain, &obs(1000, 0, false), true, true), None);
+		assert_eq!(next_state(Expired, 1000, Rail::Onchain, &obs(1000, 0, false), true), None);
 
 		// On-chain: mempool, then 1 confirmation.
-		assert_eq!(next_state(Open, None, 1000, Rail::Onchain, &obs(0, 1000, false), false, true), Some(InProgress));
-		assert_eq!(next_state(InProgress, None, 1000, Rail::Onchain, &obs(0, 1000, false), true, true), None);
-		assert_eq!(next_state(InProgress, None, 1000, Rail::Onchain, &obs(1000, 0, false), true, true), Some(Paid));
+		assert_eq!(next_state(Open, 1000, Rail::Onchain, &obs(0, 1000, false), false), Some(InProgress));
+		assert_eq!(next_state(InProgress, 1000, Rail::Onchain, &obs(0, 1000, false), true), None);
+		assert_eq!(next_state(InProgress, 1000, Rail::Onchain, &obs(1000, 0, false), true), Some(Paid));
 		// Underpaid on-chain stays open.
-		assert_eq!(next_state(Open, None, 1000, Rail::Onchain, &obs(0, 500, false), false, true), None);
+		assert_eq!(next_state(Open, 1000, Rail::Onchain, &obs(0, 500, false), false), None);
 		// The mempool payment disappears.
-		assert_eq!(next_state(InProgress, None, 1000, Rail::Onchain, &obs(0, 0, false), false, true), Some(Open));
-		assert_eq!(next_state(InProgress, None, 1000, Rail::Onchain, &obs(0, 0, false), true, true), Some(Expired));
-
-		// On-chain 1-conf reorgs roll back on-chain paid sales truthfully within the live window.
-		assert_eq!(next_state(Paid, Some(Rail::Onchain), 1000, Rail::Onchain, &obs(0, 1000, false), false, true), Some(InProgress));
-		assert_eq!(next_state(Paid, Some(Rail::Onchain), 1000, Rail::Onchain, &obs(0, 1000, false), true, true), Some(InProgress));
-		assert_eq!(next_state(Paid, Some(Rail::Onchain), 1000, Rail::Onchain, &obs(0, 0, false), false, true), Some(Open));
-		assert_eq!(next_state(Paid, Some(Rail::Onchain), 1000, Rail::Onchain, &obs(0, 0, false), true, true), Some(Expired));
-		assert_eq!(next_state(Paid, Some(Rail::Onchain), 1000, Rail::Onchain, &obs(1000, 0, false), true, true), None);
-		// Final on-chain sweep (allow_rollback = false) never rolls back confirmed Paid sales.
-		assert_eq!(next_state(Paid, Some(Rail::Onchain), 1000, Rail::Onchain, &obs(0, 0, false), true, false), None);
-		assert_eq!(next_state(Paid, Some(Rail::Onchain), 1000, Rail::Onchain, &obs(0, 1000, false), false, false), None);
-		// An on-chain reorg never rolls back a sale paid by Lightning.
-		assert_eq!(next_state(Paid, Some(Rail::Lightning), 1000, Rail::Onchain, &obs(0, 0, false), true, true), None);
+		assert_eq!(next_state(InProgress, 1000, Rail::Onchain, &obs(0, 0, false), false), Some(Open));
+		assert_eq!(next_state(InProgress, 1000, Rail::Onchain, &obs(0, 0, false), true), Some(Expired));
+		// A paid sale stays paid whatever the chain shows later.
+		assert_eq!(next_state(Paid, 1000, Rail::Onchain, &obs(0, 0, false), true), None);
+		assert_eq!(next_state(Paid, 1000, Rail::Onchain, &obs(0, 1000, false), false), None);
 	}
 }
