@@ -119,9 +119,8 @@ cd pos/web && npm test && npm run check
 - **Fees:** the owner pays the Ark server's Lightning receive fee on a sale
   paid from outside the Ark, and its intra-Ark receive fee on a sale paid
   from the same Ark server.
-- **On-chain reorgs:** a sale is paid at 1 confirmation. If its block is
-  reorganized out, the sale rolls back to `in-progress`, `open`, or `expired`
-  (clearing `paid_rail` and `paid_at`) until the payment confirms again.
+- **On-chain reorgs:** a sale is paid at 1 confirmation. A payment whose
+  block is replaced leaves the sale `paid` with less in `received_sat`.
 - **Public store registration:** `POST /api/v1/stores` is intentionally open to
   the internet; put reverse-proxy rate limiting (e.g. nginx `limit_req`) in
   front of it in production. Stores are also capped at 25 open terminal sales

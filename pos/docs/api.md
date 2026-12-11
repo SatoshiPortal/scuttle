@@ -92,10 +92,9 @@ A sale offers its rails in three fields:
 - `state` is `open`, `in-progress`, `paid`, `expired` or `canceled`.
   - `in-progress` means an on-chain payment is in the mempool. The sale stays
     `in-progress` past `expires_at` until the payment confirms.
-  - `paid` is final for Lightning; a 1-confirmation on-chain payment that is
-    reorged out rolls back truthfully (`in-progress`, `open` or `expired`).
-    `received_sat` can be higher than `amount_sat` when the payer overpaid or
-    paid more than one rail.
+  - `paid` is final: a payment whose block is replaced leaves the sale `paid`
+    with less in `received_sat`. `received_sat` can be higher than
+    `amount_sat` when the payer overpaid or paid more than one rail.
   - `expired` and `canceled` are final too, but posd keeps recording payments
     that arrive later in `received_sat`: an on-chain payment to an address a
     payer saw, for a week by default. A Lightning payment that barkd
