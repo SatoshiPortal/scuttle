@@ -714,21 +714,6 @@ impl CollectingPayments {
 				.badarg("invalid output keys")?;
 		}
 		self.check_room_for_outputs(vtxo_requests.len())?;
-		if let Some(pool) = &srv.refresh_cosigners {
-			let unlock_hash = sha256::Hash::hash(&unlock_preimage);
-			let proposed = vtxo_requests.iter().map(|r| VtxoLeafSpec {
-				vtxo: r.vtxo.clone(),
-				cosign_pubkey: Some(r.cosign_pubkey),
-				unlock_hash,
-			}).collect::<Vec<_>>();
-			let all = self.all_outputs.iter().map(|p| &p.req)
-				.chain(proposed.iter())
-				.collect::<Vec<_>>();
-			if !pool.can_admit(&self.excluded_signers, all.into_iter()) {
-				self.turned_away = true;
-				bail!("round cosigner request size limit reached, try next round");
-			}
-		}
 
 		let flux_guard = srv.vtxos_in_flux.try_lock(&input_ids)
 			.map_err(|e| { client_rslog!(RoundUserVtxoInFlux, self.round_step, vtxo: e.id); e })
@@ -852,28 +837,6 @@ impl CollectingPayments {
 			);
 			self.turned_away = true;
 			return Err(ProcessHarkParticipationError::RoundFull);
-		}
-		// For delegated-only rounds, `admissible_output_vtxos` (from `peer_leaf_cap`)
-		// is already an O(1) conservative bound; only run the exact tree-size check
-		// when interactive leaves (which add per-leaf cosign pubkeys) are present.
-		if let Some(pool) = &srv.refresh_cosigners
-			&& !self.inputs_per_cosigner.is_empty()
-		{
-			let proposed = participation.outputs.iter().map(|o| VtxoLeafSpec {
-				vtxo: o.vtxo_request.clone(),
-				cosign_pubkey: None,
-				unlock_hash: participation.unlock_hash,
-			}).collect::<Vec<_>>();
-			let all = self.all_outputs.iter().map(|p| &p.req)
-				.chain(proposed.iter())
-				.collect::<Vec<_>>();
-			if !pool.can_admit(&self.excluded_signers, all.into_iter()) {
-				if self.all_outputs.is_empty() {
-					return Err(ProcessHarkParticipationError::OutsideRetry);
-				}
-				self.turned_away = true;
-				return Err(ProcessHarkParticipationError::RoundFull);
-			}
 		}
 
 		// These two checks keep a delegated participation out of this round

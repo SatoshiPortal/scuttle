@@ -206,13 +206,12 @@ impl Pool {
 
 	/// Maximum round output leaves supported by at least `self.minimum` cached peers.
 	/// Returns `None` before enough peers have reported fresh valid limits.
-	/// Returns `Some(0)` when enough peers reported fresh limits too small for a 2-leaf tree.
 	pub(super) fn max_admissible_leaves(&self, excluded: &HashSet<PublicKey>) -> Option<usize> {
 		let mut caps: Vec<usize> = self.peers.iter()
 			.filter(|p| !excluded.contains(&p.identity))
 			.filter_map(|p| p.limits.lock().as_ref()
 				.filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
-				.and_then(|(_, l)| peer_leaf_cap(*l, self.minimum, self.fixed_sig_bytes)))
+				.map(|(_, l)| l.max_nonces.saturating_mul(3).saturating_add(1)))
 			.collect();
 		if caps.len() < self.minimum {
 			return None;
@@ -221,45 +220,18 @@ impl Pool {
 		Some(caps[self.minimum - 1])
 	}
 
-	/// Whether at least `self.minimum` cached non-excluded peers can accept a
-	/// signing batch for `leaves`. Returns `true` when fewer than `self.minimum`
-	/// peers have fresh cached limits (capacity is unknown until first probe).
-	pub(super) fn can_admit<'a>(
-		&self,
-		excluded: &HashSet<PublicKey>,
-		leaves: impl ExactSizeIterator<Item = &'a VtxoLeafSpec>,
-	) -> bool {
-		let leaf_count = leaves.len();
-		let fresh: Vec<SessionLimits> = self.peers.iter()
-			.filter(|p| !excluded.contains(&p.identity))
-			.filter_map(|p| p.limits.lock().as_ref()
-				.filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
-				.map(|(_, l)| *l))
-			.collect();
-		if fresh.len() < self.minimum {
-			return true;
-		}
-		let nodes = (leaf_count.max(2) - 1).div_ceil(3);
-		let body_bytes = signing_body_size_padded(leaves, self.minimum + 1, self.fixed_sig_bytes);
-		fresh.iter()
-			.filter(|l| l.max_nonces >= nodes && l.max_cosign_body_bytes >= body_bytes)
-			.count() >= self.minimum
-	}
-
 	/// Whether `current` already holds at least `self.minimum` distinct ready sessions
-	/// with enough nonces, body capacity, and remaining TTL for `leaves`.
+	/// with enough nonces and remaining TTL for `leaves`.
 	pub(super) fn has_ready_quorum<'a>(
 		&self, current: Option<&Reservations>, leaves: impl ExactSizeIterator<Item = &'a VtxoLeafSpec>,
 	) -> bool {
 		let Some(res) = current else { return false; };
 		let leaf_count = leaves.len();
 		let nodes = (leaf_count.max(2) - 1).div_ceil(3);
-		let min_body = signing_body_size_padded(leaves, self.minimum + 1, self.fixed_sig_bytes);
 		let now = Instant::now();
 		let ready = res.ready.lock();
 		let distinct: HashSet<PublicKey> = ready.iter()
 			.filter(|s| s.nonces.len() >= nodes
-				&& s.max_body >= min_body
 				&& has_signing_margin(s, now, self.sign_time))
 			.map(|s| s.peer.identity)
 			.collect();
@@ -484,40 +456,6 @@ fn draw_signers<T>(mut candidates: Vec<T>, minimum: usize, rng: &mut impl rand::
 	candidates
 }
 
-/// Upper bound on delegated round leaves a peer can sign given its nonce and
-/// HTTP body limits, accounting for `minimum + 1` global keys per internal node.
-/// Returns `None` for invalid/zero limits, and `Some(0)` if valid limits are
-/// too small to sign even a minimal 2-leaf tree.
-fn peer_leaf_cap(limits: SessionLimits, minimum: usize, fixed_sig_bytes: usize) -> Option<usize> {
-	if limits.max_nonces == 0 || limits.session_ttl_secs == 0 || limits.max_cosign_body_bytes == 0 {
-		return None;
-	}
-	let by_nonces = limits.max_nonces.saturating_mul(3).saturating_add(1);
-	let global_keys = minimum.saturating_add(1);
-	let envelope = br#"{"transactions":[],"sigs":[]}"#.len();
-	// Minimal 2-leaf delegated tree: 1 internal node with 2 children (302 B hex tx).
-	let min_2_leaf_body = envelope
-		.saturating_add(302)
-		.saturating_add(fixed_sig_bytes)
-		.saturating_add(15)
-		.saturating_add(69usize.saturating_mul(global_keys).saturating_sub(1));
-	if limits.max_cosign_body_bytes < min_2_leaf_body {
-		return Some(0);
-	}
-	// Each 4-ary internal node covers ~3 leaves and encodes:
-	//   tx_hex (~476 B for 4 children + fee anchor) + sig JSON (fixed + 69 * global_keys + index/amount digits).
-	let per_node_bytes = 476usize
-		.saturating_add(fixed_sig_bytes)
-		.saturating_add(24)
-		.saturating_add(69usize.saturating_mul(global_keys));
-	let max_nodes = (limits.max_cosign_body_bytes - envelope) / per_node_bytes;
-	if max_nodes == 0 {
-		return Some(2usize.min(by_nonces));
-	}
-	let by_body = max_nodes.saturating_mul(3).saturating_add(1);
-	Some(by_nonces.min(by_body))
-}
-
 fn signing_margin_for_ttl(ttl: Duration, sign_time: Duration) -> Duration {
 	sign_time.saturating_add(SIGNING_SAFETY_MARGIN).min(ttl / 2)
 }
@@ -538,33 +476,6 @@ fn fixed_signature_size(agg_nonce: AggregatedNonce) -> Result<usize> {
 		pubkeys: Vec::new(), agg_nonce,
 	};
 	Ok(serde_json::to_vec(&sig)?.len())
-}
-
-/// Like [`signing_body_size`], accounting for the 1-leaf-to-2-leaf padding
-/// that `CollectingPayments::progress` applies before calling `select`.
-fn signing_body_size_padded<'a>(
-	mut leaves: impl ExactSizeIterator<Item = &'a VtxoLeafSpec>,
-	global_keys: usize,
-	fixed_sig_bytes: usize,
-) -> usize {
-	match leaves.len() {
-		0 => 0,
-		1 => {
-			let leaf = leaves.next().expect("len == 1");
-			let interactive = usize::from(leaf.cosign_pubkey.is_some());
-			// Padded 2-leaf tree has 1 internal node with 2 children:
-			// tx_bytes = 51 + 13 + 43 * 2 = 150 -> 2 * 150 + 2 = 302 hex bytes.
-			let sats = leaf.vtxo.amount.to_sat().saturating_add(bitcoin_ext::P2TR_DUST_SAT);
-			let amount_digits = sats.checked_ilog10().unwrap_or(0) as usize;
-			br#"{"transactions":[],"sigs":[]}"#.len()
-				+ 302
-				+ fixed_sig_bytes
-				+ amount_digits
-				+ 69 * (global_keys + interactive)
-				- 1
-		},
-		_ => signing_body_size(leaves, global_keys, fixed_sig_bytes),
-	}
 }
 
 /// Size the request before selecting session keys or reserving a funding input.
@@ -671,7 +582,7 @@ mod tests {
 	}
 
 	#[test]
-	fn peer_leaf_cap_and_quorum_capacity_bound_round_leaves() {
+	fn quorum_capacity_bounds_round_leaves() {
 		let key = || Keypair::new(&SECP, &mut rand::thread_rng());
 		let cfg = Config {
 			minimum: 2,
