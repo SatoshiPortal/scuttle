@@ -412,7 +412,10 @@ async fn onchain_address(
 		);
 		return Ok((None, None, None));
 	}
-	app.chain.ensure_synced().await.map_err(ApiError::Upstream)?;
+	if let Err(e) = app.chain.ensure_synced().await {
+		tracing::warn!("chain source not synced; the sale is Lightning only: {:#}", e);
+		return Ok((None, None, None));
+	}
 	for _ in 0..MAX_ADDRESS_SKIPS {
 		let index_u32 = u32::try_from(index).context("on-chain index overflow")?;
 		let address = desc.address(index_u32, app.cfg.network)?;
