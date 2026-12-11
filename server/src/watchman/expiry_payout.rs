@@ -236,7 +236,7 @@ impl Watchman {
 					}
 					let shortfall = missing.needed.checked_sub(missing.available).unwrap_or(Amount::ZERO);
 					let Some(point) = next_sponsor_utxo(
-						&available_sponsors, &forced_sponsors, shortfall, self.config.min_cpfp_amount,
+						&available_sponsors, &forced_sponsors, shortfall,
 					) else {
 						return Err(CreateTxError::CoinSelection(missing))
 							.context("funding expiry payout");
@@ -507,10 +507,9 @@ impl Watchman {
 }
 
 /// Extra weight units that BDK omits when funding foreign segwit inputs:
-/// +2 wu for the segwit marker and flag (BDK weighs the base tx with 0 inputs)
-/// and +8 wu when adding the excess output expands the vout VarInt from 252 to 253.
+/// +8 wu when adding the excess output expands the vout VarInt from 252 to 253.
 fn foreign_payout_weight_pad(owner_outputs: usize) -> u64 {
-	2 + if owner_outputs == 252 { 8 } else { 0 }
+	if owner_outputs == 252 { 8 } else { 0 }
 }
 
 /// Returns a monotonic `last_seen` timestamp strictly newer than both any prior
@@ -523,38 +522,24 @@ fn next_payout_seen_at(now: u64, prior_seen: Option<u64>, last_evicted: Option<u
 	floor.map_or(now, |prev| now.max(prev.saturating_add(1)))
 }
 
-/// Pick the next confirmed watchman UTXO to sponsor a fee shortfall: prefer the
-/// smallest unused UTXO that covers `shortfall` on its own (plus 500 sat headroom
-/// for input/change overhead), otherwise fall back to the largest unused UTXO.
-/// Prefers leaving at least `min_cpfp_reserve` in remaining confirmed UTXOs when
-/// possible, but falls back without the reserve constraint so owner payouts are
-/// never stalled on a funded wallet.
+/// Pick the next confirmed watchman UTXO to sponsor a fee shortfall: the
+/// smallest unused UTXO that covers `shortfall` on its own (plus 500 sat
+/// headroom for input/change overhead), otherwise the largest unused UTXO.
 /// Expects `available_sponsors` to be sorted ascending by value.
 fn next_sponsor_utxo(
 	available_sponsors: &[(OutPoint, Amount)],
 	forced_sponsors: &[OutPoint],
 	shortfall: Amount,
-	min_cpfp_reserve: Amount,
 ) -> Option<OutPoint> {
 	let target = shortfall.checked_add(Amount::from_sat(500)).unwrap_or(Amount::MAX_MONEY);
-	let pick = |predicate: &dyn Fn(&OutPoint, Amount) -> bool| {
-		available_sponsors.iter()
-			.find(|(point, value)| predicate(point, *value) && *value >= target)
-			.or_else(|| available_sponsors.iter().rev().find(|(point, value)| predicate(point, *value)))
-			.map(|(point, _)| *point)
-	};
-	if min_cpfp_reserve > Amount::ZERO && available_sponsors.len() > 1 {
-		let unused_total = available_sponsors.iter()
-			.filter(|(p, _)| !forced_sponsors.contains(p))
-			.fold(0u64, |acc, (_, v)| acc.saturating_add(v.to_sat()));
-		if let Some(point) = pick(&|point, value| {
-			!forced_sponsors.contains(point)
-				&& unused_total.saturating_sub(value.to_sat()) >= min_cpfp_reserve.to_sat()
-		}) {
-			return Some(point);
-		}
+	if let Some((point, _)) = available_sponsors.iter()
+		.find(|(point, value)| !forced_sponsors.contains(point) && *value >= target)
+	{
+		return Some(*point);
 	}
-	pick(&|point, _| !forced_sponsors.contains(point))
+	available_sponsors.iter().rev()
+		.find(|(point, _)| !forced_sponsors.contains(point))
+		.map(|(point, _)| *point)
 }
 
 const COINBASE_MATURITY: u32 = 100;
@@ -607,10 +592,9 @@ fn sponsor_spent_elsewhere(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use bdk_wallet::KeychainKind;
 	use bitcoin::hashes::Hash;
 	use bitcoin::secp256k1::Keypair;
-	use bitcoin::{Network, ScriptBuf, TxIn, TxOut, Witness};
+	use bitcoin::{ScriptBuf, TxIn, TxOut, Witness};
 
 	#[test]
 	fn foreign_payout_weight_pad_covers_even_feerates_and_252_owners() {
@@ -678,45 +662,6 @@ mod tests {
 	}
 
 	#[test]
-	fn sponsored_payout_returns_change_to_watchman_not_external_drain() {
-		let xpriv = bitcoin::bip32::Xpriv::new_master(Network::Regtest, &[42u8; 32]).unwrap();
-		let desc = format!("tr({xpriv}/0/*)");
-		let mut wallet = bdk_wallet::Wallet::create_single(desc)
-			.network(Network::Regtest)
-			.create_wallet_no_persist()
-			.unwrap();
-		let own_addr = wallet.reveal_next_address(KeychainKind::External).address;
-		let funding_tx = Transaction {
-			version: bitcoin::transaction::Version::TWO,
-			lock_time: bitcoin::absolute::LockTime::ZERO,
-			input: vec![TxIn::default()],
-			output: vec![TxOut {
-				value: Amount::from_sat(50_000_000),
-				script_pubkey: own_addr.script_pubkey(),
-			}],
-		};
-		let block = bitcoin::BlockHash::from_byte_array([9u8; 32]);
-		let anchor = bdk_wallet::chain::ConfirmationBlockTime {
-			block_id: bdk_wallet::chain::BlockId { height: 100, hash: block },
-			confirmation_time: 1_700_000_000,
-		};
-		wallet.apply_unconfirmed_txs([(funding_tx.clone(), 1_700_000_000)]);
-		let mut update = bdk_wallet::chain::TxUpdate::default();
-		update.anchors.insert((anchor, funding_tx.compute_txid()));
-		wallet.apply_update(bdk_wallet::Update {
-			tx_update: update,
-			..Default::default()
-		}).unwrap();
-
-		let external_kp = Keypair::from_seckey_slice(&crate::SECP, &[99u8; 32]).unwrap();
-		let external_drain = ScriptBuf::new_p2tr(&crate::SECP, external_kp.x_only_public_key().0, None);
-		let watchman_change = wallet.next_unused_address(KeychainKind::External).script_pubkey();
-		assert_ne!(watchman_change, external_drain);
-		assert!(wallet.is_mine(watchman_change.clone()));
-		assert!(!wallet.is_mine(external_drain));
-	}
-
-	#[test]
 	fn next_sponsor_utxo_prefers_smallest_sufficient_then_largest() {
 		let op = |vout| OutPoint::new(Txid::from_byte_array([3u8; 32]), vout);
 		let sponsors = vec![
@@ -725,21 +670,12 @@ mod tests {
 			(op(2), Amount::from_sat(50_000_000)),
 		];
 		// Small shortfall picks the 10k UTXO rather than locking up the 50M UTXO.
-		assert_eq!(next_sponsor_utxo(&sponsors, &[], Amount::from_sat(1_000), Amount::ZERO), Some(op(1)));
+		assert_eq!(next_sponsor_utxo(&sponsors, &[], Amount::from_sat(1_000)), Some(op(1)));
 		// Very small shortfall (400 sat + 500 headroom <= 1000) picks the 1k UTXO.
-		assert_eq!(next_sponsor_utxo(&sponsors, &[], Amount::from_sat(400), Amount::ZERO), Some(op(0)));
+		assert_eq!(next_sponsor_utxo(&sponsors, &[], Amount::from_sat(400)), Some(op(0)));
 		// Huge shortfall larger than every single UTXO picks the largest unused UTXO first.
-		assert_eq!(next_sponsor_utxo(&sponsors, &[], Amount::from_sat(60_000_000), Amount::ZERO), Some(op(2)));
-		assert_eq!(next_sponsor_utxo(&sponsors, &[op(2)], Amount::from_sat(60_000_000), Amount::ZERO), Some(op(1)));
-		assert_eq!(next_sponsor_utxo(&sponsors, &[op(0), op(1), op(2)], Amount::from_sat(100), Amount::ZERO), None);
-		// With a CPFP reserve of 200k, the 50M UTXO is preferred to stay in reserve
-		// while smaller UTXOs exist, and used as fallback once nothing else remains.
-		assert_eq!(next_sponsor_utxo(&sponsors, &[], Amount::from_sat(60_000_000), Amount::from_sat(200_000)), Some(op(1)));
-		assert_eq!(next_sponsor_utxo(&sponsors, &[op(1), op(0)], Amount::from_sat(1_000), Amount::from_sat(200_000)), Some(op(2)));
-		// A dust UTXO alongside a large UTXO never bricks owner sponsorship.
-		let mixed = vec![(op(0), Amount::from_sat(500)), (op(1), Amount::from_sat(50_000_000))];
-		assert_eq!(next_sponsor_utxo(&mixed, &[op(0)], Amount::from_sat(1_500), Amount::from_sat(10_000)), Some(op(1)));
-		// A single-UTXO wallet is still allowed to sponsor owner payouts.
-		assert_eq!(next_sponsor_utxo(&[sponsors[2]], &[], Amount::from_sat(1_000), Amount::from_sat(200_000)), Some(op(2)));
+		assert_eq!(next_sponsor_utxo(&sponsors, &[], Amount::from_sat(60_000_000)), Some(op(2)));
+		assert_eq!(next_sponsor_utxo(&sponsors, &[op(2)], Amount::from_sat(60_000_000)), Some(op(1)));
+		assert_eq!(next_sponsor_utxo(&sponsors, &[op(0), op(1), op(2)], Amount::from_sat(100)), None);
 	}
 }
