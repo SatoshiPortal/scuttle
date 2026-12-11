@@ -1934,6 +1934,14 @@ async fn receive_payments(
 		res.shutdown_jobs().await;
 	}
 	let closed_at = std::time::Instant::now().min(deadline.into_std());
+	// Refresh admissible output capacity from the live peer limits probed during
+	// admission so even a cold-start round cannot admit more delegated leaves than
+	// the cosigner quorum can sign.
+	if let Some(cap) = srv.refresh_cosigners.as_ref()
+		.and_then(|p| p.max_admissible_leaves(&state.excluded_signers))
+	{
+		state.round_data.admissible_output_vtxos = state.round_data.max_output_vtxos.min(cap);
+	}
 	// after the interactive sign-ups, also add our delegated participations
 	//
 	// This order is load-bearing: it is what gives interactive participations
