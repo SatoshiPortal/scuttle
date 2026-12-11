@@ -35,7 +35,7 @@ use bark::persist::models::{
 	PaidInvoice, StoredBoard, StoredExit, StoredRoundState, Unlocked, RoundStateId, SerdeRoundState,
 };
 use bark::round::RoundState;
-use bark::round::refresh_proof::{Evidence, Origin, Verification};
+use bark::round::refresh_proof::{Origin, Verification};
 use bark::vtxo::{ExpiryPayoutState, VtxoLockHolder, VtxoState, VtxoStateKind};
 
 
@@ -56,7 +56,6 @@ impl BarkPersister for Dummy {
 		&self,
 		_origin: &Origin,
 		_verification: &Verification,
-		_evidence: Option<&Evidence>,
 	) -> anyhow::Result<()> {
 		Ok(())
 	}

@@ -48,7 +48,7 @@ pub mod indexed_db;
 
 use std::ops::RangeBounds;
 use std::collections::HashMap;
-use crate::round::refresh_proof::{Evidence, Origin, Verification};
+use crate::round::refresh_proof::{Origin, Verification};
 
 use anyhow::Context;
 use bitcoin::{Amount, Transaction, Txid};
@@ -122,7 +122,6 @@ pub mod partition {
 	pub const BOARD: u8 = 18;
 	pub const REFRESH_PENDING: u8 = 19;
 	pub const REFRESH_VERIFICATION: u8 = 20;
-	pub const REFRESH_EVIDENCE: u8 = 21;
 
 	pub const LAST_IDS: u8 = u8::MAX;
 }
@@ -465,17 +464,13 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 		self.inner.read().await.get_all(partition::REFRESH_PENDING).await?.iter().map(Record::to_data).collect()
 	}
 
-	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification,
-		evidence: Option<&Evidence>) -> anyhow::Result<()> {
+	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification) -> anyhow::Result<()> {
 		let mut db = self.inner.write().await;
 		let key = origin.id.as_ref();
 		let Some(pending) = db.get(partition::REFRESH_PENDING, key).await? else { return Ok(()) };
 		if pending.to_data::<Origin>()? != *origin { return Ok(()); }
-		if let Some(e) = evidence {
-			db.put(Record::from_data(partition::REFRESH_EVIDENCE, key, None, e)?).await?;
-		}
 		db.put(Record::from_data(partition::REFRESH_VERIFICATION, key, None, verification)?).await?;
-		if evidence.is_some() { db.delete(partition::REFRESH_PENDING, key).await?; }
+		db.delete(partition::REFRESH_PENDING, key).await?;
 		Ok(())
 	}
 

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::round::refresh_proof::{Evidence, Origin, Verification};
+use crate::round::refresh_proof::{Origin, Verification};
 
 use anyhow::Context;
 use bitcoin::{Amount, Network, Txid};
@@ -134,9 +134,8 @@ impl BarkPersister for SqliteClient {
 		refresh_proof::pending_origins(&self.connect()?)
 	}
 
-	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification,
-		evidence: Option<&Evidence>) -> anyhow::Result<()> {
-		refresh_proof::record_verification(&self.connect()?, origin, verification, evidence)
+	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification) -> anyhow::Result<()> {
+		refresh_proof::record_verification(&self.connect()?, origin, verification)
 	}
 
 	async fn refresh_verifications(&self, ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verification>> {

@@ -420,13 +420,13 @@ pub async fn test_refresh_proof_requires_recorded_origin(db: &impl BarkPersister
 		..origin.clone()
 	};
 	db.remember_refresh_origin(&conflicting).await.unwrap();
-	db.record_refresh_verification(&conflicting, &Verification::Invalid, None).await.unwrap();
+	db.record_refresh_verification(&conflicting, &Verification::Invalid).await.unwrap();
 	assert_eq!(db.refresh_verifications(&ids).await.unwrap(), pending);
-	db.record_refresh_verification(&origin, &Verification::Invalid, None).await.unwrap();
+	db.record_refresh_verification(&origin, &Verification::Invalid).await.unwrap();
 	let verified = db.refresh_verifications(&ids).await.unwrap();
 	assert_eq!(verified.get(&origin.id), Some(&Verification::Invalid));
 	assert!(!verified.contains_key(&board));
-	assert_eq!(db.pending_refresh_origins().await.unwrap(), vec![origin]);
+	assert!(db.pending_refresh_origins().await.unwrap().is_empty());
 }
 
 pub async fn test_store_and_get_vtxo(db: &impl BarkPersister) {
