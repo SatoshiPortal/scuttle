@@ -27,7 +27,7 @@ pub(crate) mod test_suite;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use crate::round::refresh_proof::{Evidence, Origin, Verification};
+use crate::round::refresh_proof::{Origin, Verification};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -84,8 +84,7 @@ pub trait BarkPersister: Send + Sync + 'static {
 
 	async fn pending_refresh_origins(&self) -> anyhow::Result<Vec<Origin>>;
 
-	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification,
-		evidence: Option<&Evidence>) -> anyhow::Result<()>;
+	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification) -> anyhow::Result<()>;
 
 	async fn refresh_verifications(&self, ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verification>>;
 

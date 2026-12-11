@@ -10,14 +10,14 @@ use rusqlite::Connection;
 
 use ark::VtxoId;
 
-use crate::round::refresh_proof::{Evidence, Origin, Verification};
+use crate::round::refresh_proof::{Origin, Verification};
 
 pub(crate) fn create_table(conn: &Connection) -> anyhow::Result<()> {
 	conn.execute_batch("
 		CREATE TABLE IF NOT EXISTS bark_refresh_proof (
-			vtxo_id TEXT PRIMARY KEY, origin TEXT NOT NULL, verification TEXT, evidence BLOB
+			vtxo_id TEXT PRIMARY KEY, origin TEXT NOT NULL, verification TEXT
 		);
-		CREATE INDEX IF NOT EXISTS bark_refresh_proof_pending ON bark_refresh_proof(vtxo_id) WHERE evidence IS NULL;
+		CREATE INDEX IF NOT EXISTS bark_refresh_proof_pending ON bark_refresh_proof(vtxo_id) WHERE verification IS NULL;
 	").context("failed to create bark_refresh_proof table")
 }
 
@@ -30,7 +30,7 @@ pub(crate) fn remember_origin(conn: &Connection, origin: &Origin) -> anyhow::Res
 }
 
 pub(crate) fn pending_origins(conn: &Connection) -> anyhow::Result<Vec<Origin>> {
-	let mut stmt = conn.prepare("SELECT origin FROM bark_refresh_proof WHERE evidence IS NULL")?;
+	let mut stmt = conn.prepare("SELECT origin FROM bark_refresh_proof WHERE verification IS NULL")?;
 	let mut rows = stmt.query([])?;
 	let mut result = Vec::new();
 	while let Some(row) = rows.next()? {
@@ -43,14 +43,12 @@ pub(crate) fn record_verification(
 	conn: &Connection,
 	origin: &Origin,
 	verification: &Verification,
-	evidence: Option<&Evidence>,
 ) -> anyhow::Result<()> {
 	conn.execute(
-		"UPDATE bark_refresh_proof SET verification = ?1, evidence = ?2 \
-			WHERE vtxo_id = ?3 AND origin = ?4 AND evidence IS NULL",
+		"UPDATE bark_refresh_proof SET verification = ?1 \
+			WHERE vtxo_id = ?2 AND origin = ?3 AND verification IS NULL",
 		(
 			serde_json::to_string(verification)?,
-			evidence.map(serde_json::to_vec).transpose()?,
 			origin.id.to_string(),
 			serde_json::to_string(origin)?,
 		),

@@ -30,12 +30,6 @@ pub enum Verification {
 	Verified(BTreeSet<XOnlyPublicKey>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Evidence {
-	pub funding: Transaction,
-	pub proof: RefreshProofV1,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -169,7 +163,7 @@ impl Wallet {
 		Ok(())
 	}
 
-	/// False means the remote did not supply usable evidence and needs a later retry.
+	/// False means the server has no proof yet and the origin needs a later retry.
 	async fn sync_refresh_origin(
 		&self, origin: &Origin, srv: &ServerConnection, server: PublicKey, chain: BlockHash,
 		funding: &OnceCell<Option<Transaction>>,
@@ -191,18 +185,17 @@ impl Wallet {
 		let result = (|| -> anyhow::Result<_> {
 			anyhow::ensure!(bytes.len() <= ark::encode::MAX_VEC_SIZE, "oversized refresh proof");
 			let proof: RefreshProofV1 = serde_json::from_slice(&bytes).context("invalid refresh proof encoding")?;
-			let keys = proof.verify(chain, origin.id, &vtxo, funding)?;
-			Ok((Verification::Verified(keys), Some(Evidence { funding: funding.clone(), proof })))
+			Ok(proof.verify(chain, origin.id, &vtxo, funding)?)
 		})();
-		let (verification, evidence) = match result {
-			Ok(v) => v,
+		let verification = match result {
+			Ok(keys) => Verification::Verified(keys),
 			Err(e) => {
 				log::warn!("Invalid refresh proof for {}: {:#}", origin.id, e);
-				(Verification::Invalid, None)
+				Verification::Invalid
 			}
 		};
-		self.inner.db.record_refresh_verification(origin, &verification, evidence.as_ref()).await?;
-		Ok(evidence.is_some())
+		self.inner.db.record_refresh_verification(origin, &verification).await?;
+		Ok(true)
 	}
 }
 
