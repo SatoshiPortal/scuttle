@@ -579,16 +579,10 @@ impl Wallet {
 		ensure!(answered.contains(&id), "the server returned no status for round output {id}");
 		let status = statuses.remove(&id)
 			.with_context(|| format!("the server returned an unusable status for round output {id}"))?;
-		if !status.own_mailbox {
-			warn!("Round output {id} belongs to another mailbox; marking spent");
-			return self.mark_vtxos_as_spent([id]).await;
-		}
+		ensure!(status.own_mailbox, "the server reports round output {id} bound to another mailbox");
 		if let Some(payout) = status.payout {
 			self.inner.db.set_vtxo_expiry_payout_state(id, payout).await?;
 			return Ok(());
-		}
-		if status.state == VtxoSpendState::Spent {
-			return self.mark_vtxos_as_spent([id]).await;
 		}
 		ensure!(status.state == VtxoSpendState::Spendable,
 			"the server does not report the round output spendable");
