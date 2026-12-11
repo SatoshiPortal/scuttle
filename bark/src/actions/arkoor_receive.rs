@@ -91,6 +91,7 @@ pub enum Progress {
 	/// the server to register the stored VTXOs that are neither registered nor
 	/// lost yet, and a drive that leaves some of them unresolved records a
 	/// pending receive movement.
+	/// On a server in expiry payout mode that movement credits the VTXOs already registered.
 	Registering(Resolution),
 	/// Every VTXO is refused, registered or lost. The registered ones still
 	/// need to become spendable and the lost ones spent.
@@ -142,14 +143,14 @@ impl WalletAction for ArkoorReceive {
 				let resolution = match register_arkoor_receive(wallet, &self, resolution.clone()).await {
 					Ok(resolution) => resolution,
 					Err(e) => {
-						record_pending_arkoor_receive(wallet, &self, resolution).await?;
+						record_pending_arkoor_receive(wallet, &self, resolution, false).await?;
 						return Err(e);
 					},
 				};
 				if self.vtxo_ids().all(|id| resolution.is_resolved(id)) {
 					Progress::Settling(resolution)
 				} else {
-					record_pending_arkoor_receive(wallet, &self, &resolution).await?;
+					record_pending_arkoor_receive(wallet, &self, &resolution, wallet.expiry_payouts().await).await?;
 					return Ok(Advance::Park {
 						state: ArkoorReceive { progress: Progress::Registering(resolution), ..self },
 						wake_after: None,
@@ -294,19 +295,40 @@ async fn arkoor_receive_movement_update(
 		.produced_vtxos(credited))
 }
 
-/// Records the receive as a pending movement crediting nothing, unless the
-/// action already has its movement.
+/// Records the receive as a pending movement, unless the action already has
+/// its movement. With `credit_registered` (a server in expiry payout mode),
+/// the VTXOs the server registered become spendable and are credited now: a
+/// VTXO bound to another wallet's mailbox stays held by the action and keeps
+/// the receive open, but does not hold back the others.
 async fn record_pending_arkoor_receive(
 	wallet: &Wallet,
 	recv: &ArkoorReceive,
 	resolution: &Resolution,
+	credit_registered: bool,
 ) -> Result<(), AdvanceError> {
-	wallet.inner.movements.get_or_create_movement_with_action(
+	let credited = if credit_registered {
+		wallet.unlock_vtxos(
+			&resolution.registered,
+			Some(VtxoLockHolder::Action { id: recv.id() }),
+		).await.retry()?;
+		recv.vtxos.iter()
+			.filter(|v| resolution.registered.contains(&v.id()))
+			.cloned()
+			.collect::<Vec<_>>()
+	} else {
+		Vec::new()
+	};
+	let update = arkoor_receive_movement_update(wallet, recv, resolution, &credited).await?;
+	let id = wallet.inner.movements.get_or_create_movement_with_action(
 		Subsystem::ARKOOR,
 		ArkoorMovement::Receive.to_string(),
 		&recv.id(),
-		arkoor_receive_movement_update(wallet, recv, resolution, &[]).await?,
+		update.clone(),
 	).await.context("failed to create arkoor receive movement").retry()?;
+	if credit_registered {
+		wallet.inner.movements.update_movement(id, update).await
+			.context("failed to update arkoor receive movement").retry()?;
+	}
 	Ok(())
 }
 
@@ -321,6 +343,7 @@ async fn register_arkoor_receive(
 	let pending = recv.vtxos.iter()
 		.filter(|v| !resolution.is_resolved(v.id()))
 		.collect::<Vec<_>>();
+	let pending_ids = pending.iter().map(|v| v.id()).collect::<Vec<_>>();
 
 	// Registers them all at once first, and one by one when the server refuses the batch.
 	let refused = match wallet.register_vtxo_transactions_with_server(&pending).await {
@@ -355,16 +378,19 @@ async fn register_arkoor_receive(
 		}
 	}
 
-	check_payout_ownership(wallet, recv, &mut resolution).await.retry()?;
+	check_payout_ownership(wallet, recv, &pending_ids, &mut resolution).await.retry()?;
 	resolution.registered.sort_unstable();
 	resolution.lost.sort_unstable();
 	Ok(resolution)
 }
 
 /// A successful registration alone does not establish which wallet receives the expiry payout.
+/// Only the VTXOs this drive asked the server to register are checked: a VTXO credited by an
+/// earlier drive may be spent since.
 async fn check_payout_ownership(
 	wallet: &Wallet,
 	recv: &ArkoorReceive,
+	pending: &[VtxoId],
 	resolution: &mut Resolution,
 ) -> anyhow::Result<()> {
 	let (server, _) = wallet.require_server().await?;
@@ -372,7 +398,7 @@ async fn check_payout_ownership(
 		return Ok(());
 	}
 	let to_check = recv.vtxos.iter()
-		.filter(|v| !resolution.invalid.contains(&v.id()))
+		.filter(|v| pending.contains(&v.id()))
 		.collect::<Vec<_>>();
 	let statuses = wallet.fetch_received_vtxo_statuses(&to_check).await?;
 	for vtxo in to_check {
