@@ -19,6 +19,7 @@ mod unspent_index;
 
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -30,7 +31,7 @@ use bitcoin::bip32::Fingerprint;
 use bitcoin::secp256k1::PublicKey;
 use lightning_invoice::Bolt11Invoice;
 use log::debug;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 use ark::{Vtxo, VtxoId};
 use ark::lightning::{PaymentHash, Preimage};
@@ -63,7 +64,7 @@ impl SqliteClient {
 		let path = db_file.as_ref().to_path_buf();
 
 		debug!("Opening database at {}", path.display());
-		let mut conn = rusqlite::Connection::open(&path)
+		let mut conn = BarkConnection::open(&path)
 			.with_context(|| format!("Error connecting to database {}", path.display()))?;
 
 		// The db holds wallet state. New wallets are hardened at creation; for
@@ -120,28 +121,65 @@ impl SqliteClient {
 		Ok(Some((network, fingerprint)))
 	}
 
-	fn connect(&self) -> anyhow::Result<Connection> {
-		rusqlite::Connection::open(&self.connection_string)
+	fn connect(&self) -> anyhow::Result<BarkConnection> {
+		BarkConnection::open(&self.connection_string)
 			.with_context(|| format!("Error connecting to database {}", self.connection_string.display()))
+	}
+}
+
+/// A connection whose transactions take the write lock at BEGIN, where sqlite waits for the busy timeout.
+struct BarkConnection(Connection);
+
+impl BarkConnection {
+	fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+		Ok(Self(Connection::open(path)?))
+	}
+
+	fn transaction(&mut self) -> rusqlite::Result<Transaction<'_>> {
+		self.0.transaction_with_behavior(TransactionBehavior::Immediate)
+	}
+}
+
+impl From<Connection> for BarkConnection {
+	fn from(conn: Connection) -> Self {
+		Self(conn)
+	}
+}
+
+impl Deref for BarkConnection {
+	type Target = Connection;
+
+	fn deref(&self) -> &Connection {
+		&self.0
+	}
+}
+
+impl DerefMut for BarkConnection {
+	fn deref_mut(&mut self) -> &mut Connection {
+		&mut self.0
 	}
 }
 
 #[async_trait]
 impl BarkPersister for SqliteClient {
 	async fn remember_refresh_origin(&self, origin: &Origin) -> anyhow::Result<()> {
-		refresh_proof::remember_origin(&self.connect()?, origin)
+		let conn = self.connect()?;
+		refresh_proof::remember_origin(&conn, origin)
 	}
 
 	async fn pending_refresh_origins(&self) -> anyhow::Result<Vec<Origin>> {
-		refresh_proof::pending_origins(&self.connect()?)
+		let conn = self.connect()?;
+		refresh_proof::pending_origins(&conn)
 	}
 
 	async fn record_refresh_verification(&self, origin: &Origin, verification: &Verification) -> anyhow::Result<()> {
-		refresh_proof::record_verification(&self.connect()?, origin, verification)
+		let conn = self.connect()?;
+		refresh_proof::record_verification(&conn, origin, verification)
 	}
 
 	async fn refresh_verifications(&self, ids: &[VtxoId]) -> anyhow::Result<HashMap<VtxoId, Verification>> {
-		refresh_proof::verifications(&self.connect()?, ids)
+		let conn = self.connect()?;
+		refresh_proof::verifications(&conn, ids)
 	}
 
 	async fn init_wallet(&self, properties: &WalletProperties) -> anyhow::Result<()> {
@@ -156,14 +194,19 @@ impl BarkPersister for SqliteClient {
 
 	#[cfg(feature = "onchain-bdk")]
 	async fn initialize_bdk_wallet(&self) -> anyhow::Result<bdk_wallet::ChangeSet> {
-	    let mut conn = self.connect()?;
-		Ok(bdk_wallet::WalletPersister::initialize(&mut conn)?)
+		let mut conn = self.connect()?;
+		let mut tx = conn.transaction()?;
+		let changeset = bdk_wallet::WalletPersister::initialize(&mut tx)?;
+		tx.commit()?;
+		Ok(changeset)
 	}
 
 	#[cfg(feature = "onchain-bdk")]
 	async fn store_bdk_wallet_changeset(&self, changeset: &bdk_wallet::ChangeSet) -> anyhow::Result<()> {
-	    let mut conn = self.connect()?;
-		bdk_wallet::WalletPersister::persist(&mut conn, changeset)?;
+		let mut conn = self.connect()?;
+		let mut tx = conn.transaction()?;
+		bdk_wallet::WalletPersister::persist(&mut tx, changeset)?;
+		tx.commit()?;
 		Ok(())
 	}
 
@@ -225,9 +268,8 @@ impl BarkPersister for SqliteClient {
 		&self,
 		action_id: &str,
 	) -> anyhow::Result<Option<MovementId>> {
-		let mut conn = self.connect()?;
-		let tx = conn.transaction()?;
-		query::get_movement_id_by_action(&tx, action_id)
+		let conn = self.connect()?;
+		query::get_movement_id_by_action(&conn, action_id)
 	}
 
 	async fn unlink_movement_from_action(&self, action_id: &str) -> anyhow::Result<()> {
@@ -633,6 +675,10 @@ pub mod helpers {
 
 #[cfg(test)]
 mod test {
+	use std::sync::mpsc;
+	use std::thread;
+	use std::time::Duration;
+
 	use ark::ProtocolEncoding;
 	use ark::test_util::VTXO_VECTORS;
 
@@ -647,6 +693,35 @@ mod test {
 		));
 		let _ = std::fs::remove_file(&path);
 		path
+	}
+
+	/// A write that reads first waits for another writer instead of failing with "database is locked".
+	#[tokio::test]
+	async fn read_then_write_waits_for_other_writer() {
+		let path = std::env::temp_dir().join(format!(
+			"bark-read-then-write-{}.sqlite", std::process::id(),
+		));
+		let _ = std::fs::remove_file(&path);
+		let db = SqliteClient::open(&path).unwrap();
+
+		let (locked_tx, locked_rx) = mpsc::channel();
+		let holder_path = path.clone();
+		let holder = thread::spawn(move || {
+			let mut conn = Connection::open(&holder_path).unwrap();
+			let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+			locked_tx.send(()).unwrap();
+			thread::sleep(Duration::from_millis(500));
+			tx.commit().unwrap();
+		});
+		locked_rx.recv().unwrap();
+
+		let subsystem = MovementSubsystem { name: "test".into(), kind: "test".into() };
+		db.get_or_create_movement_for_action(
+			&subsystem, jiff::Timestamp::now(), "read-then-write", MovementUpdate::new(),
+		).await.unwrap();
+
+		holder.join().unwrap();
+		std::fs::remove_file(&path).unwrap();
 	}
 
 	#[tokio::test]

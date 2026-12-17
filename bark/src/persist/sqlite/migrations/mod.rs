@@ -48,6 +48,8 @@ use anyhow::Context;
 use log::debug;
 use rusqlite::{Connection, Transaction};
 
+use super::BarkConnection;
+
 use m0001_initial_version::Migration0001;
 use m0002_config::Migration0002;
 use m0003_payment_history::Migration0003;
@@ -106,7 +108,7 @@ impl MigrationContext {
 	}
 
 	/// Perform all initliazation scripts
-	pub fn do_all_migrations(&self, conn: &mut Connection) -> anyhow::Result<()> {
+	pub fn do_all_migrations(&self, conn: &mut BarkConnection) -> anyhow::Result<()> {
 		let tx = conn.transaction().context("Failed to start transcation")?;
 		self.init_migrations(&tx)?;
 		tx.commit().context("Failed to commit transaction")?;
@@ -183,7 +185,7 @@ impl MigrationContext {
 	/// Attempts to perform a migration if needed
 	fn try_migration(
 		&self,
-		conn: &mut Connection,
+		conn: &mut BarkConnection,
 		migration: &impl Migration
 	) -> anyhow::Result<()> {
 		// Start the transaction
@@ -307,7 +309,7 @@ mod test {
 
 	#[test]
 	fn test_good_migration() {
-		let mut conn = rusqlite::Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		let migs = MigrationContext::new();
 
 		migs.init_migrations(&conn).unwrap();
@@ -373,7 +375,7 @@ mod test {
 
 	#[test]
 	fn test_bad_migration() {
-		let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		let migs = MigrationContext::new();
 
 		migs.init_migrations(&conn).unwrap();

@@ -117,11 +117,12 @@ mod test {
 	use serde_json::json;
 
 	use crate::exit::ExitState;
+	use crate::persist::sqlite::BarkConnection;
 	use crate::persist::sqlite::migrations::MigrationContext;
 
 	use super::*;
 
-	fn run_migrations_up_to_28(conn: &mut Connection) {
+	fn run_migrations_up_to_28(conn: &mut BarkConnection) {
 		let ctx = MigrationContext::new();
 		// `do_all_migrations` runs everything registered; the test only relies on the
 		// schema being at >= 28 before we seed pre-refactor rows.
@@ -187,7 +188,7 @@ mod test {
 			},
 		]);
 
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		run_migrations_up_to_28(&mut conn);
 
 		// Wipe and re-seed so we test the rewrite path even though `do_all_migrations` has

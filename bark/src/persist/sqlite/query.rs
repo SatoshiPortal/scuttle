@@ -160,10 +160,10 @@ pub fn create_new_movement(
 }
 
 pub fn get_movement_id_by_action(
-	tx: &Transaction,
+	conn: &Connection,
 	action_id: &str,
 ) -> anyhow::Result<Option<MovementId>> {
-	let mut statement = tx.prepare(
+	let mut statement = conn.prepare(
 		"SELECT id FROM bark_movements WHERE action_id = ?1"
 	)?;
 	let id = statement.query_row([action_id], |row| row.get::<_, u32>(0))
@@ -1332,13 +1332,15 @@ mod test {
 	use ark::test_util::VTXO_VECTORS;
 
 	use crate::persist::sqlite::helpers::in_memory_db;
+	use crate::persist::sqlite::BarkConnection;
 	use crate::persist::sqlite::migrations::MigrationContext;
 
 	use super::*;
 
 	#[test]
 	fn test_update_vtxo_state() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let tx = conn.transaction().unwrap();
@@ -1371,7 +1373,8 @@ mod test {
 
 	#[test]
 	fn test_store_vtxo_idempotent() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let tx = conn.transaction().unwrap();
@@ -1404,7 +1407,8 @@ mod test {
 	/// inserting a redundant state history row.
 	#[test]
 	fn test_update_vtxo_state_idempotent() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let tx = conn.transaction().unwrap();
@@ -1454,7 +1458,8 @@ mod test {
 	#[test]
 	#[allow(deprecated)]
 	fn test_release_vtxo_lock() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let tx = conn.transaction().unwrap();
@@ -1493,7 +1498,8 @@ mod test {
 
 	#[test]
 	fn test_mark_vtxos_registered() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let tx = conn.transaction().unwrap();
@@ -1525,7 +1531,8 @@ mod test {
 
 	#[test]
 	fn test_get_unregistered_vtxo_ids() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let tx = conn.transaction().unwrap();
@@ -1563,7 +1570,8 @@ mod test {
 
 	#[test]
 	fn test_vtxo_lookups_by_id_scan_nothing() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		for ids_query in [
@@ -1588,7 +1596,8 @@ mod test {
 
 	#[test]
 	fn test_unregistered_vtxo_ids_checks_state_first() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let plan = query_plan(&conn, UNREGISTERED_VTXO_IDS);
@@ -1599,7 +1608,8 @@ mod test {
 
 	#[test]
 	fn test_unspent_vtxos_are_read_without_the_history() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let plan = query_plan(&conn, &vtxos_by_state_query(&[VtxoStateKind::Spendable]));
@@ -1609,7 +1619,8 @@ mod test {
 
 	#[test]
 	fn test_unspent_vtxo_table_follows_the_latest_state() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 		let unspent = |conn: &Connection| conn
 			.prepare("SELECT vtxo_id FROM bark_unspent_vtxo ORDER BY vtxo_id").unwrap()
@@ -1648,7 +1659,8 @@ mod test {
 
 	#[test]
 	fn test_mailbox_checkpoint_stores_correct_value() {
-		let (_, mut conn) = in_memory_db();
+		let (_, conn) = in_memory_db();
+		let mut conn = BarkConnection::from(conn);
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		// Initial checkpoint should be 0

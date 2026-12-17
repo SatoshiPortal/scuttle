@@ -139,11 +139,11 @@ mod test {
 	use super::*;
 
 	use bitcoin::Weight;
-	use rusqlite::Connection;
 
+	use crate::persist::sqlite::BarkConnection;
 	use super::super::MigrationContext;
 
-	fn run_through_migration_28(conn: &mut Connection) {
+	fn run_through_migration_28(conn: &mut BarkConnection) {
 		use super::super::{
 			m0001_initial_version::Migration0001,
 			m0002_config::Migration0002,
@@ -213,7 +213,7 @@ mod test {
 
 	#[test]
 	fn test_migration_0029_preserves_vtxo_bytes() {
-		let mut conn = Connection::open_in_memory().unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		run_through_migration_28(&mut conn);
 
 		// Insert a couple of fixture VTXOs at version 28 (full-encoded raw_vtxo).

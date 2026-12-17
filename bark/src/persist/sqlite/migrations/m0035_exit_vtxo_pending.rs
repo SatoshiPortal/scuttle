@@ -169,11 +169,12 @@ mod test {
 	use rusqlite::Connection;
 	use serde_json::json;
 
+	use crate::persist::sqlite::BarkConnection;
 	use crate::persist::sqlite::migrations::MigrationContext;
 
 	use super::*;
 
-	fn init(conn: &mut Connection) {
+	fn init(conn: &mut BarkConnection) {
 		// Apply every prior migration so we have a realistic schema (including the
 		// `bark_movements`, `bark_exit_states`, and `bark_vtxo_state` shapes) — then
 		// reset the migration counter so we can call our migration directly.
@@ -251,7 +252,7 @@ mod test {
 		).ok().flatten()
 	}
 
-	fn run_migration(conn: &mut Connection) {
+	fn run_migration(conn: &mut BarkConnection) {
 		let tx = conn.transaction().unwrap();
 		Migration0035 {}.do_migration(&tx).unwrap();
 		tx.commit().unwrap();
@@ -270,7 +271,7 @@ mod test {
 	/// and the lock holder names the movement.
 	#[test]
 	fn start_exit_locks_vtxo_to_movement() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let vtxo_id = "v1";
 		seed_vtxo(&conn, vtxo_id, "Spent", r#"{"type":"spent"}"#);
@@ -293,7 +294,7 @@ mod test {
 	/// when the exit progresses to `AwaitingDelta`.
 	#[test]
 	fn processing_all_broadcast_locks_vtxo() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let vtxo_id = "v2";
 		seed_vtxo(&conn, vtxo_id, "Spent", r#"{"type":"spent"}"#);
@@ -326,7 +327,7 @@ mod test {
 	/// another flow racing in.
 	#[test]
 	fn processing_partial_broadcast_locks_vtxo() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let vtxo_id = "v3";
 		seed_vtxo(&conn, vtxo_id, "Spent", r#"{"type":"spent"}"#);
@@ -364,7 +365,7 @@ mod test {
 			        "claimable_since": { "height": 90, "hash": "33".repeat(32) },
 			        "claim_txid": "44".repeat(32) }),
 		] {
-			let mut conn = Connection::open(":memory:").unwrap();
+			let mut conn = BarkConnection::open(":memory:").unwrap();
 			init(&mut conn);
 			let vtxo_id = "v_post";
 			seed_vtxo(&conn, vtxo_id, "Spent", r#"{"type":"spent"}"#);
@@ -381,7 +382,7 @@ mod test {
 	/// Already-Claimed: VTXO is Exited (terminal) and the movement keeps its Successful status.
 	#[test]
 	fn claimed_exit_marks_vtxo_exited() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let vtxo_id = "v4";
 		seed_vtxo(&conn, vtxo_id, "Spent", r#"{"type":"spent"}"#);
@@ -403,7 +404,7 @@ mod test {
 	/// state reconciled — we just can't backfill the link.
 	#[test]
 	fn exit_without_movement_still_updates_vtxo() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let vtxo_id = "v5";
 		seed_vtxo(&conn, vtxo_id, "Spent", r#"{"type":"spent"}"#);
@@ -423,7 +424,7 @@ mod test {
 	/// with no holder — the data is recoverable from current_kind alone.
 	#[test]
 	fn in_progress_exit_without_movement_locks_with_no_holder() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let vtxo_id = "v_no_mvt";
 		seed_vtxo(&conn, vtxo_id, "Spent", r#"{"type":"spent"}"#);
@@ -440,7 +441,7 @@ mod test {
 	/// happen in practice but the schema doesn't prevent it), don't clobber it.
 	#[test]
 	fn non_spent_vtxo_is_left_alone() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let vtxo_id = "v6";
 		seed_vtxo(&conn, vtxo_id, "Spendable", r#"{"type":"spendable"}"#);

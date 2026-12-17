@@ -59,6 +59,7 @@ mod test {
 	use rusqlite::Connection;
 	use serde_json::json;
 
+	use crate::persist::sqlite::BarkConnection;
 	use crate::persist::sqlite::migrations::MigrationContext;
 
 	use super::*;
@@ -66,7 +67,7 @@ mod test {
 	const EXIT_SUBSYSTEM: &str = "bark.exit";
 	const EXIT_MOVEMENT_KIND: &str = "start";
 
-	fn init(conn: &mut Connection) {
+	fn init(conn: &mut BarkConnection) {
 		let ctx = MigrationContext::new();
 		ctx.do_all_migrations(conn).expect("migrations apply cleanly");
 		conn.execute("DELETE FROM bark_exit_states", ()).unwrap();
@@ -118,7 +119,7 @@ mod test {
 		).unwrap()
 	}
 
-	fn run(conn: &mut Connection) {
+	fn run(conn: &mut BarkConnection) {
 		let tx = conn.transaction().unwrap();
 		Migration0036 {}.do_migration(&tx).unwrap();
 		tx.commit().unwrap();
@@ -142,7 +143,7 @@ mod test {
 			        "claim_txid": "00".repeat(32) }),
 		];
 		for (i, state) in states.iter().enumerate() {
-			let mut conn = Connection::open(":memory:").unwrap();
+			let mut conn = BarkConnection::open(":memory:").unwrap();
 			init(&mut conn);
 			let mid = seed_exit_with_movement(&conn, &format!("v{}", i), state, "successful");
 
@@ -159,7 +160,7 @@ mod test {
 	/// movement, VtxoAlreadySpent would already be Canceled (new state, no old data).
 	#[test]
 	fn terminal_movements_are_left_alone() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let claimed = json!({
 			"type": "claimed", "tip_height": 100,
@@ -177,7 +178,7 @@ mod test {
 	/// only the legacy Successful path gets reverted.
 	#[test]
 	fn already_pending_movement_unchanged() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		init(&mut conn);
 		let start = json!({ "type": "start", "tip_height": 100 });
 		let mid = seed_exit_with_movement(&conn, "v_pending", &start, "pending");

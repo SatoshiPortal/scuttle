@@ -86,12 +86,11 @@ impl Migration for Migration0038 {
 
 #[cfg(test)]
 mod test {
-	use rusqlite::Connection;
-
 	use ark::VtxoId;
 
 	use crate::actions::WalletActionCheckpoint;
 	use crate::actions::board_legacy::Progress;
+	use crate::persist::sqlite::BarkConnection;
 	use crate::persist::sqlite::migrations::MigrationContext;
 
 	use bitcoin::consensus::encode::serialize_hex;
@@ -122,7 +121,7 @@ mod test {
 
 	#[test]
 	fn migrates_pending_board_to_checkpoint() {
-		let mut conn = Connection::open(":memory:").unwrap();
+		let mut conn = BarkConnection::open(":memory:").unwrap();
 		let ctx = MigrationContext::new();
 		ctx.do_all_migrations(&mut conn).expect("migrations apply cleanly");
 
