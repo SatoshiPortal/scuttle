@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 use crate::round::refresh_proof::{Origin, Verification};
 
@@ -50,6 +51,9 @@ use crate::vtxo::{ExpiryPayoutState, VtxoLockHolder, VtxoState, VtxoStateKind, W
 
 /// The default sqlite db file for when no file path was provided
 pub const DEFAULT_DB_FILE: &str = "db.sqlite";
+
+/// How long a statement waits for another connection to release the lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An implementation of the BarkPersister using rusqlite. Changes are persisted using the given
 /// [PathBuf].
@@ -135,7 +139,9 @@ struct BarkConnection(Connection);
 impl BarkConnection {
 	#[allow(clippy::disallowed_methods)]
 	fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
-		Ok(Self(Connection::open(path)?))
+		let conn = Connection::open(path)?;
+		conn.busy_timeout(BUSY_TIMEOUT)?;
+		Ok(Self(conn))
 	}
 
 	fn transaction(&mut self) -> rusqlite::Result<Transaction<'_>> {
