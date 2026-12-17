@@ -625,6 +625,11 @@ impl RoundState {
 					return true;
 				}
 
+				if event.round_seq() < round_seq {
+					trace!("ignoring replayed message from old round");
+					return false;
+				}
+
 				if event.attempt_seq() < attempt_seq {
 					trace!("ignoring replayed message from old attempt");
 					return false;
@@ -3278,6 +3283,53 @@ mod test {
 		).await.expect("our leaf is in the tree");
 		assert_eq!(new_vtxos.len(), 1);
 		assert_eq!(new_vtxos[0].unlock_hash(), Some(our_unlock_hash));
+	}
+
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn ignores_finished_event_of_previous_round() {
+		let (wallet, _conn) = Wallet::offline_for_test().await;
+		let secp = Secp256k1::new();
+		let cosign_key = Keypair::new(&secp, &mut rand::thread_rng());
+
+		let participation = RoundParticipation {
+			inputs: vec![],
+			outputs: vec![],
+			unblinded_mailbox_id: None,
+			cosigner_strategy: CosignerStrategy::Unrestricted,
+		};
+		let mut round = RoundState::new_interactive(participation, None);
+		round.flow = RoundFlowState::InteractiveOngoing {
+			round_seq: RoundSeq::new(5),
+			attempt_seq: 0,
+			state: AttemptState::AwaitingUnsignedVtxoTree {
+				cosign_keys: vec![cosign_key],
+				unlock_hash: UnlockHash::hash(&rand::random::<UnlockPreimage>()),
+			},
+		};
+
+		let event = RoundEvent::Finished(RoundFinished {
+			round_seq: RoundSeq::new(4),
+			attempt_seq: 0,
+			cosign_sigs: vec![],
+			signed_round_tx: Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: bitcoin::absolute::LockTime::ZERO,
+				input: vec![],
+				output: vec![],
+			},
+		});
+
+		let updated = round.process_event(&wallet, &event).await;
+		if let RoundFlowState::Failed { ref error } = round.flow {
+			panic!("the round failed: {}", error);
+		}
+		assert!(!updated);
+		assert!(matches!(round.flow, RoundFlowState::InteractiveOngoing {
+			attempt_seq: 0,
+			state: AttemptState::AwaitingUnsignedVtxoTree { .. },
+			..
+		}));
 	}
 
 	#[test]
