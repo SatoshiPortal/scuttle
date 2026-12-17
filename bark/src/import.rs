@@ -17,6 +17,7 @@ use ark::vtxo::Full;
 use server_rpc::protos::VtxoSpendState;
 
 use crate::Wallet;
+use crate::mailbox::{MAILBOX_PROCESSING_LOCK_KEY, MAILBOX_PROCESSING_LOCK_TIMEOUT};
 use crate::vtxo::{ServerStatusAdoption, VtxoState, VtxoValidationError};
 
 /// Why a VTXO could not be imported.
@@ -80,6 +81,11 @@ impl Wallet {
 		vtxos: &[Vtxo<Full>],
 		args: ImportVtxoArgs,
 	) -> Result<Vec<VtxoId>, ImportVtxoError> {
+		// The arkoor receive takes this lock around its own check and store.
+		let _mailbox = self.inner.lock_manager.lock(
+			MAILBOX_PROCESSING_LOCK_KEY, MAILBOX_PROCESSING_LOCK_TIMEOUT,
+		).await.context("failed to acquire mailbox processing lock")?;
+
 		let mut ids = Vec::<VtxoId>::with_capacity(vtxos.len());
 		let mut pending = Vec::<&Vtxo<Full>>::with_capacity(vtxos.len());
 		for vtxo in vtxos {
