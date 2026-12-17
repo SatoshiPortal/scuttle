@@ -1,0 +1,2 @@
+- Fix a refresh failing when the previous round's result arrives after the next round started
+  [#3012](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/3012)
