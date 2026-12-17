@@ -90,6 +90,8 @@ impl SqliteClient {
 		db_file: impl AsRef<Path>,
 	) -> anyhow::Result<Option<(Network, Fingerprint)>> {
 		let path = db_file.as_ref();
+		// Read-only: no transaction can write through this connection.
+		#[allow(clippy::disallowed_methods)]
 		let conn = rusqlite::Connection::open_with_flags(
 			path,
 			OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -131,6 +133,7 @@ impl SqliteClient {
 struct BarkConnection(Connection);
 
 impl BarkConnection {
+	#[allow(clippy::disallowed_methods)]
 	fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
 		Ok(Self(Connection::open(path)?))
 	}

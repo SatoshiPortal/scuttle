@@ -1,0 +1,6 @@
+disallowed-methods = [
+	{ path = "rusqlite::Connection::open", reason = "open a BarkConnection, whose transactions take the write lock at BEGIN" },
+	{ path = "rusqlite::Connection::open_with_flags", reason = "open a BarkConnection, whose transactions take the write lock at BEGIN" },
+	{ path = "rusqlite::Connection::open_in_memory", reason = "open a BarkConnection, whose transactions take the write lock at BEGIN" },
+	{ path = "rusqlite::Connection::transaction", reason = "a deferred transaction fails with SQLITE_BUSY when it upgrades to a write; use BarkConnection::transaction" },
+]

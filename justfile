@@ -84,6 +84,10 @@ test-ffi:
 check-lib-arithmetic:
 	cargo clippy -p ark-lib --tests
 
+# bark opens sqlite only through BarkConnection, see bark/clippy.toml
+check-bark-sqlite:
+	cargo clippy -p bark-wallet --lib --features onchain-bdk -- -A clippy::all -D clippy::disallowed_methods
+
 check-fuzz:
 	cargo check --manifest-path fuzz/Cargo.toml --all-targets
 
@@ -111,7 +115,7 @@ check-use-bark-as-dependency:
 	cargo init barktest
 	cd barktest && cargo add bark-wallet && cargo update && cargo build
 
-checks: prechecks check-lib-arithmetic check-wasm-tests check-wasm-nwc check-no-nwc check-ffi check-rustls-provider check
+checks: prechecks check-lib-arithmetic check-bark-sqlite check-wasm-tests check-wasm-nwc check-no-nwc check-ffi check-rustls-provider check
 
 check-commits:
 	bash contrib/check-commits.sh

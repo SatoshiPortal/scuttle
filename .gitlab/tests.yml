@@ -308,6 +308,15 @@ check-lib-arithmetic:
   script:
     - bash contrib/ci-env/ci.sh bash -c "just check-lib-arithmetic"
 
+check-bark-sqlite:
+  interruptible: true
+  stage: test
+  extends: .test-rules-no-tags
+  needs:
+    - prechecks
+  script:
+    - bash contrib/ci-env/ci.sh bash -c "just check-bark-sqlite"
+
 bark-esplora:
   interruptible: true
   stage: test
