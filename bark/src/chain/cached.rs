@@ -87,6 +87,12 @@ impl CachedChainSource {
 		Self::new(ChainSource::offline_for_test(network), None)
 	}
 
+	/// Builds a chain source pointed at a test Esplora URL without validating genesis.
+	#[cfg(all(test, feature = "sqlite"))]
+	pub(crate) fn esplora_for_test(network: Network, url: &str) -> Self {
+		Self::new(ChainSource::esplora_for_test(network, url), None)
+	}
+
 	/// The backend client, for the onchain wallet sync. It only reads the chain.
 	#[cfg(feature = "onchain-bdk")]
 	pub(crate) fn inner(&self) -> &ChainSourceClient {
@@ -161,7 +167,7 @@ impl CachedChainSource {
 	}
 
 	/// Drops the cached block hashes, statuses and mempool ancestry.
-	fn clear_statuses(&self) {
+	pub(crate) fn clear_statuses(&self) {
 		self.block_ref_cache.clear();
 		self.tx_status_cache.clear();
 		self.outpoint_spent_cache.clear();

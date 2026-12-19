@@ -242,8 +242,14 @@ impl ChainSource {
 	/// which is what turns "this path performs no chain access" into an assertion.
 	#[cfg(all(test, feature = "sqlite"))]
 	pub(crate) fn offline_for_test(network: Network) -> Self {
+		Self::esplora_for_test(network, "http://127.0.0.1:1")
+	}
+
+	/// Builds a chain source pointed at a test Esplora URL without validating genesis.
+	#[cfg(all(test, feature = "sqlite"))]
+	pub(crate) fn esplora_for_test(network: Network, url: &str) -> Self {
 		let inner = ChainSourceClient::Esplora(
-			esplora_client::Builder::new("http://127.0.0.1:1")
+			esplora_client::Builder::new(url)
 				.build_async_with_sleeper::<BarkSleeper>()
 				.expect("esplora client builds without connecting"),
 		);

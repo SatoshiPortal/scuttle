@@ -1632,6 +1632,16 @@ impl Wallet {
 		lock_manager: Box<dyn LockManager>,
 	) -> (Wallet, rusqlite::Connection) {
 		let network = Network::Regtest;
+		let chain = Arc::new(CachedChainSource::offline_for_test(network));
+		Self::for_test_with_chain(network, chain, lock_manager).await
+	}
+
+	#[cfg(all(test, feature = "sqlite"))]
+	pub(crate) async fn for_test_with_chain(
+		network: Network,
+		chain: Arc<CachedChainSource>,
+		lock_manager: Box<dyn LockManager>,
+	) -> (Wallet, rusqlite::Connection) {
 		let seed = WalletSeed::new_from_seed(network, &[1; 64]);
 		let mut config = Config::network_default(network);
 		config.server_address = "http://127.0.0.1:1".to_owned();
@@ -1646,7 +1656,6 @@ impl Wallet {
 			mailbox_pubkey: None,
 		}).await.unwrap();
 
-		let chain = Arc::new(CachedChainSource::offline_for_test(network));
 		let notifications = NotificationDispatch::new();
 		let movements = Arc::new(MovementManager::new(db.clone(), notifications.clone()));
 		let exit = Exit::new(db.clone(), chain.clone(), movements.clone()).await.unwrap();
