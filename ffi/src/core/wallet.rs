@@ -13,7 +13,6 @@ use ark::{ProtocolEncoding, VtxoId};
 
 use bark::WalletSeed;
 use bark::onchain::OnchainWalletTrait;
-use bark::refresh::MaintenanceRefresh;
 use bark::persist::BarkPersister;
 
 use crate::config::Config;
@@ -1225,7 +1224,13 @@ impl Wallet {
 	// Refresh
 	// ------------------------------------------------------------------------
 
-	pub async fn refresh_vtxos(&self, vtxo_ids: Vec<String>) -> Result<Option<String>, Error> {
+	/// Refresh the given VTXOs in the next round and wait until the round
+	/// ends. Returns the status of the round, or `None` when nothing was
+	/// refreshed. A round that fails or is canceled returns an error.
+	pub async fn refresh_vtxos(
+		&self,
+		vtxo_ids: Vec<String>,
+	) -> Result<Option<types::RoundStatus>, Error> {
 		let ids: Result<Vec<_>, _> = vtxo_ids
 			.iter()
 			.map(|id| {
@@ -1233,18 +1238,16 @@ impl Wallet {
 			})
 			.collect();
 		let result = self.inner.refresh_vtxos(ids?).await?;
-		Ok(result.map(|s| format!("{:?}", s)))
+		Ok(result.map(Into::into))
 	}
 
 	/// Refresh the VTXOs that need it, as the config's auto-refresh strategy
-	/// says. Returns the status of the round for a self-signed refresh, or the
-	/// round state id of a delegated one.
-	pub async fn maintenance_refresh(&self) -> Result<Option<String>, Error> {
+	/// says. Returns the refresh it made, or `None` when nothing was
+	/// refreshed. A self-signed round that fails or is canceled returns an
+	/// error.
+	pub async fn maintenance_refresh(&self) -> Result<Option<types::MaintenanceRefresh>, Error> {
 		let result = self.inner.maintenance_refresh().await?;
-		Ok(result.map(|r| match r {
-			MaintenanceRefresh::SelfSigned(status) => format!("{:?}", status),
-			MaintenanceRefresh::Delegated(state_id) => state_id.to_string(),
-		}))
+		Ok(result.map(Into::into))
 	}
 
 	pub async fn refresh_vtxos_delegated(
@@ -1368,6 +1371,9 @@ impl Wallet {
 			// straight into a printable record.
 			bitcoind_pass: None,
 			vtxo_refresh_expiry_threshold: Some(cfg.vtxo_refresh_expiry_threshold.to_u16()),
+			vtxo_refresh_schedule_margin: Some(cfg.vtxo_refresh_schedule_margin.to_u16()),
+			vtxo_refresh_participation_delta: Some(cfg.vtxo_refresh_participation_delta.to_u16()),
+			vtxo_refresh_schedule_grace: Some(cfg.vtxo_refresh_schedule_grace.to_u16()),
 			vtxo_exit_margin: Some(cfg.vtxo_exit_margin.to_u16()),
 			auto_refresh_strategy: Some(cfg.auto_refresh_strategy.into()),
 			board_lifetime: Some(cfg.board_lifetime.to_u16()),
@@ -1471,10 +1477,11 @@ impl Wallet {
 		Ok(pb.into())
 	}
 
-	/// Derive a fresh key and return the address to fund a board with from
-	/// elsewhere, e.g. as a payjoin receiver. Persist the returned info and
-	/// pass it to [`Self::board_psbt`] with the funding PSBT. See
-	/// [`Self::board_builder`] for `expiry_height`.
+	/// Derive a fresh key, open a board cosign session with the server and
+	/// return the address to fund a board with from elsewhere, e.g. as a
+	/// payjoin receiver. Pass the returned info to [`Self::board_psbt`] with
+	/// the funding PSBT, before anyone broadcasts the funding transaction.
+	/// See [`Self::board_builder`] for `expiry_height`.
 	pub async fn board_funding_address(
 		&self,
 		expiry_height: Option<u32>,
@@ -1526,9 +1533,12 @@ impl Wallet {
 	///
 	/// A finalized PSBT is broadcast by bark; an unfinalized one leaves the
 	/// broadcast to another party and bark waits for the transaction to
-	/// appear. The board commits to the PSBT's txid, so if the other party
-	/// changes the transaction, call this again with the new PSBT and the
-	/// same `funding`.
+	/// appear. Nobody may broadcast the funding transaction before this
+	/// returns.
+	///
+	/// The board commits to the PSBT's txid, and the server accepts one
+	/// cosign request per board cosign session. For a changed funding
+	/// transaction, make a new funding address and PSBT.
 	///
 	/// Fails once `funding` is too close to its expiry height; make a new
 	/// funding address then.
@@ -2490,6 +2500,9 @@ mod tests {
 			bitcoind_user: None,
 			bitcoind_pass: None,
 			vtxo_refresh_expiry_threshold: None,
+			vtxo_refresh_schedule_margin: None,
+			vtxo_refresh_participation_delta: None,
+			vtxo_refresh_schedule_grace: None,
 			vtxo_exit_margin: None,
 			auto_refresh_strategy: None,
 			board_lifetime: None,

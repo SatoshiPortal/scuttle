@@ -17,6 +17,7 @@ mod board;
 mod board_legacy;
 pub mod sync;
 pub mod config;
+pub mod cosigners;
 pub mod database;
 pub mod filters;
 pub mod mailbox_manager;
@@ -31,6 +32,7 @@ pub mod system;
 
 pub(crate) mod bitcoin_blocklist;
 pub mod bitcoind;
+mod htlc;
 mod intman;
 pub mod ln;
 pub mod nursery;
@@ -43,6 +45,7 @@ pub mod utils;
 
 
 use crate::bitcoin_blocklist::BitcoinAddressBlocklist;
+use crate::cosigners::Cosigners;
 use crate::database::BlockTable;
 use crate::database::htlc_vtxo::{self, HtlcDirection};
 use crate::database::tree::VtxoTreeUpdate;
@@ -66,7 +69,7 @@ use futures::Stream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use ark::{ProtocolEncoding, ServerVtxoPolicy, Vtxo, VtxoId, VtxoPolicy, VtxoRequest};
 use ark::vtxo::Full;
@@ -211,7 +214,7 @@ impl RoundHandle {
 pub struct Server {
 	config: Config,
 	db: database::Db,
-	refresh_cosigners: Option<Arc<round::cosigners::Pool>>,
+	refresh_cosigners: Option<Arc<round::refresh_cosigners::Pool>>,
 	refresh_retry_at: parking_lot::RwLock<Option<SystemTime>>,
 	server_key: Secret<Keypair>,
 	server_pubkey: PublicKey, // public key part of former
@@ -249,6 +252,7 @@ pub struct Server {
 	fee_estimator: Arc<FeeEstimator>,
 	/// scriptPubkeys in the bitcoin address blocklist
 	bitcoin_address_blocklist: Option<BitcoinAddressBlocklist>,
+	cosigners: Option<Arc<Cosigners>>,
 }
 
 impl Server {
@@ -438,7 +442,7 @@ impl Server {
 		let refresh_cosigners = cfg.refresh_cosigners.as_ref().map(|c| -> anyhow::Result<_> {
 			let path = bip32::DerivationPath::from_str("m/2'/2'")?;
 			let coordinator = master_xpriv.derive_priv(&SECP, &path)?.to_keypair(&SECP);
-			round::cosigners::Pool::new(c, cfg.network, coordinator,
+			round::refresh_cosigners::Pool::new(c, cfg.network, coordinator,
 				&[server_key.public_key(), mailbox_key.public_key(), ephemeral_master_key.public_key()],
 				cfg.nb_round_nonces, cfg.round_sign_time, cfg.round_submit_time)
 		}).transpose()?;
@@ -503,6 +507,10 @@ impl Server {
 		);
 		}
 
+		let cosigners = cfg.cosigners.as_ref()
+			.map(|c| Cosigners::new(c, &server_key, cfg.nb_round_nonces)).transpose()?
+			.map(Arc::new);
+
 		let (round_event_tx, _rx) = broadcast::channel(8);
 		let (round_input_tx, round_input_rx) = tokio::sync::mpsc::unbounded_channel();
 		let (round_trigger_tx, round_trigger_rx) = tokio::sync::mpsc::channel(1);
@@ -545,6 +553,7 @@ impl Server {
 			board_cosign_sessions: parking_lot::Mutex::new(TimedEntryMap::new()),
 			fee_estimator,
 			bitcoin_address_blocklist,
+			cosigners,
 		};
 
 		let srv = Arc::new(srv);
@@ -563,6 +572,10 @@ impl Server {
 		srv.lightning_manager.spawn_hold_settler(srv.clone(), settlement_stream);
 
 		srv.clone().start_offboard_retry_task().await;
+
+		if let Some(cosigners) = srv.cosigners.clone() {
+			tokio::spawn(async move { cosigners.verify_all().await });
+		}
 
 		let srv2 = srv.clone();
 		tokio::spawn(async move {
@@ -815,25 +828,49 @@ impl Server {
 			Ok((stored_by_id, anchors))
 		}).await?;
 
-		for vtxo in &vtxos {
-			let vtxo_id = vtxo.id();
-			let stored = &stored_by_id[&vtxo_id];
-			let anchor_txid = vtxo.chain_anchor().txid;
-			let anchor_vtx = &anchors_by_txid[&anchor_txid];
+		// Validating a chain checks a signature per tx, and a request can
+		// carry hundreds of txs. Run it off the async workers so it doesn't
+		// stall the runtime.
+		let span = tracing::Span::current();
+		let (vtxos, signed_txs, registered_ids) = tokio::task::spawn_blocking(move || {
+			let _span = span.enter();
+			let mut signed_txs: Vec<Transaction> = Vec::new();
+			let mut seen_txids: HashSet<Txid> = HashSet::new();
+			let mut registered_ids: Vec<VtxoId> = Vec::with_capacity(vtxos.len());
 
-			let anchor_tx = anchor_vtx.signed_tx()
-				.context(anchor_txid)
-				.badarg("chain anchor tx has no signed_tx")?;
+			for vtxo in &vtxos {
+				let vtxo_id = vtxo.id();
+				let stored = &stored_by_id[&vtxo_id];
+				let anchor_txid = vtxo.chain_anchor().txid;
+				let anchor_vtx = &anchors_by_txid[&anchor_txid];
 
-			// Validate the VTXO against its chain anchor
-			vtxo.validate(&anchor_tx)
-				.context(vtxo_id)
-				.badarg("vtxo validation failed")?;
+				let anchor_tx = anchor_vtx.signed_tx()
+					.context(anchor_txid)
+					.badarg("chain anchor tx has no signed_tx")?;
 
-			// Only after validation: building the chain of an invalid vtxo panics.
-			Self::check_registration_matches_stored(&stored.vtxo, vtxo)?;
+				// Validate the VTXO against its chain anchor
+				vtxo.validate(&anchor_tx)
+					.context(vtxo_id)
+					.badarg("vtxo validation failed")?;
 
-		}
+				// Only after validation: building the chain of an invalid vtxo panics.
+				Self::check_registration_matches_stored(&stored.vtxo, vtxo)?;
+
+				// Collect all signed transactions from the VTXO, deduplicating
+				// by txid since different vtxos can share parent transactions.
+				for item in vtxo.transactions() {
+					let txid = item.tx.compute_txid();
+					if seen_txids.insert(txid) {
+						trace!("Registering virtual tx {} for vtxo {}", txid, vtxo_id);
+						signed_txs.push(item.tx);
+					}
+				}
+
+				registered_ids.push(vtxo_id);
+			}
+			debug!("Registering {} virtual txs for {} vtxos", signed_txs.len(), registered_ids.len());
+			anyhow::Ok((vtxos, signed_txs, registered_ids))
+		}).await.context("vtxo registration validation task failed")??;
 		self.check_registration_inputs_not_exited(&vtxos).await?;
 
 		fn registration_update(vtxos: &[Vtxo<Full>]) -> VtxoTreeUpdate {
@@ -861,7 +898,11 @@ impl Server {
 		// checked above to differ from the stored one only in its witnesses.
 		self.db.write(async |t| {
 			let mut vtxos = vtxos;
-			if let Err(error) = t.execute_vtxo_tree_update(registration_update(&vtxos)).await {
+			let initial_update = VtxoTreeUpdate::new()
+				.upsert_signed_tx(signed_txs)
+				.provide_signatures(vtxos.clone())
+				.mark_vtxos_registered(registered_ids);
+			if let Err(error) = t.execute_vtxo_tree_update(initial_update).await {
 				if !t.expiry_payouts() || !matches!(error.downcast_ref::<ExpiryPayoutRefusal>(),
 					Some(ExpiryPayoutRefusal::DecidedForPayout(_))) {
 					return Err(error);

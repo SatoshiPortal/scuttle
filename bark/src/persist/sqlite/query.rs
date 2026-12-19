@@ -909,6 +909,28 @@ pub fn get_exit_vtxo_entries(conn: &Connection) -> anyhow::Result<Vec<StoredExit
 	Ok(result)
 }
 
+/// See [crate::persist::BarkPersister::get_exited_vtxos_without_live_exit].
+pub fn get_exited_vtxos_without_live_exit(conn: &Connection) -> anyhow::Result<Vec<WalletVtxo>> {
+	let query = format!(
+		"SELECT {VTXO_VIEW_COLUMNS}
+		FROM vtxo_view
+		WHERE state_kind IN (SELECT atom FROM json_each(?1))
+			AND NOT EXISTS (
+				SELECT 1 FROM bark_exit_states AS e
+				WHERE e.vtxo_id = vtxo_view.id AND json_extract(e.state, '$.type') != ?2
+			)
+		ORDER BY expiry_height ASC, amount_sat DESC",
+	);
+
+	let mut statement = conn.prepare(&query)?;
+	let rows = statement.query(params![
+		serde_json::to_string(&[VtxoStateKind::Exited])?,
+		ExitStateKind::Canceled.as_str(),
+	])?;
+
+	rows_to_wallet_vtxos(rows)
+}
+
 pub fn get_exit_vtxo_entry(conn: &Connection, id: &VtxoId) -> anyhow::Result<Option<StoredExit>> {
 	let mut statement = conn.prepare(
 		"SELECT vtxo_id, state, history, movement_id FROM bark_exit_states WHERE vtxo_id = ?1;",
@@ -1190,6 +1212,43 @@ pub fn record_settled_lightning_receive(
 		":amount_sat": amount.to_sat() as i64,
 	})?;
 	Ok(())
+}
+
+pub fn store_htlc_preimage(
+	conn: &Connection,
+	payment_hash: PaymentHash,
+	preimage: Preimage,
+) -> anyhow::Result<()> {
+	let query = "
+		INSERT INTO bark_htlc_preimage (payment_hash, preimage)
+		VALUES (:payment_hash, :preimage)
+		ON CONFLICT(payment_hash) DO NOTHING";
+	let mut statement = conn.prepare(query)?;
+	statement.execute(named_params! {
+		":payment_hash": payment_hash.as_hex().to_string(),
+		":preimage": preimage.as_hex().to_string(),
+	})?;
+	Ok(())
+}
+
+pub fn get_htlc_preimage(
+	conn: &Connection,
+	payment_hash: PaymentHash,
+) -> anyhow::Result<Option<Preimage>> {
+	let query = "SELECT preimage FROM bark_htlc_preimage WHERE payment_hash = :payment_hash";
+	let mut statement = conn.prepare(query)?;
+	let mut rows = statement.query(named_params! {
+		":payment_hash": payment_hash.as_hex().to_string(),
+	})?;
+
+	let row = match rows.next()? {
+		Some(row) => row,
+		None => return Ok(None),
+	};
+	let preimage_str: String = row.get("preimage")?;
+	let preimage = Preimage::from_str(&preimage_str)
+		.context("invalid preimage hex in bark_htlc_preimage")?;
+	Ok(Some(preimage))
 }
 
 pub fn get_settled_lightning_receive(

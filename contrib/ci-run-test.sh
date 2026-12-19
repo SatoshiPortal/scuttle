@@ -6,6 +6,14 @@ if [ -z "$TEST_VERSION" ]; then
   exit 1
 fi
 
+# Keep the test data in memory if the runner mounts a tmpfs at /test-ram.
+# With KEEP_ALL_TEST_DATA the data of every test is kept, which doesn't fit.
+if [ -n "${TEST_DIRECTORY:-}" ] && [ "${KEEP_ALL_TEST_DATA:-}" != "1" ] && [ "${KEEP_ALL_TEST_DATA:-}" != "true" ] && [ -w /test-ram ]; then
+  TEST_DIRECTORY="/test-ram/$(basename "$TEST_DIRECTORY")"
+  export TEST_DIRECTORY
+  echo "Keeping test data in memory: ${TEST_DIRECTORY}"
+fi
+
 # -----------------------------------------
 # - State flag – prevent double execution -
 # -----------------------------------------

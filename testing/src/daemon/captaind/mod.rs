@@ -14,10 +14,13 @@ use bitcoin::{Amount, Network, Txid};
 use bitcoin::address::{Address, NetworkUnchecked};
 use log::{error, info, trace, warn};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-use tokio::sync::{self, mpsc};
+use tokio::sync::{self, mpsc, Notify};
 use tokio::process::Command;
 
-use server_log::{parse_record, FinishedPoolIssuance, ParsedRecord, LogMsg, SyncedToHeight};
+use server_log::{
+	parse_record, FinishedPoolIssuance, ParsedRecord, LogMsg, CosignerReady,
+	CosignerUnavailable, SyncedToHeight, RoundFinished,
+};
 use server_rpc::{self as rpc, protos};
 pub use server::config::{self, Config};
 use server::database::Db;
@@ -31,7 +34,7 @@ use crate::{Bitcoind, Daemon, DaemonHelper, TestContext};
 use crate::daemon::{DaemonState, LogHandler, STDOUT_LOGFILE};
 use crate::constants::env::{CAPTAIND_EXEC, OLD_CAPTAIND_EXEC};
 use crate::ports::pick_port;
-use crate::util::{poll_interval, resolve_path, wait_timeout, FutureExt};
+use crate::util::{poll_interval, resolve_path, wait_for_change, wait_timeout, FutureExt};
 
 pub type Captaind = Daemon<CaptaindHelper>;
 
@@ -120,10 +123,20 @@ impl Default for VtxoPoolState {
 	fn default() -> Self { VtxoPoolState::NotReady }
 }
 
+/// What captaind logged when it verified its cosigners at its latest start.
+#[derive(Debug, Default, Clone)]
+pub struct CosignerChecks {
+	pub ready: Vec<CosignerReady>,
+	pub unavailable: Vec<CosignerUnavailable>,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
+	/// Notified after every log line that can change the state.
+	changed: Arc<Notify>,
 	vtxopool_state: VtxoPoolState,
 	sync_height: BlockHeight,
+	cosigner_checks: CosignerChecks,
 }
 
 impl SlogHandler for Arc<parking_lot::Mutex<State>> {
@@ -138,6 +151,15 @@ impl SlogHandler for Arc<parking_lot::Mutex<State>> {
 			self.lock().sync_height = sth.height;
 		}
 
+		// logged right at startup, before a test could add a handler
+		if let Ok(l) = log.try_as::<CosignerReady>() {
+			self.lock().cosigner_checks.ready.push(l);
+		}
+		if let Ok(l) = log.try_as::<CosignerUnavailable>() {
+			self.lock().cosigner_checks.unavailable.push(l);
+		}
+
+		self.lock().changed.notify_waiters();
 		false
 	}
 }
@@ -159,6 +181,10 @@ pub struct CaptaindHelper {
 impl Captaind {
 	pub fn bitcoind(&self) -> &Bitcoind {
 		&self.inner.bitcoind
+	}
+
+	pub fn bitcoind_arc(&self) -> Arc<Bitcoind> {
+		Arc::clone(&self.inner.bitcoind)
 	}
 
 	pub fn config(&self) -> parking_lot::MutexGuard<'_, Config> {
@@ -454,6 +480,22 @@ impl Captaind {
 		rx
 	}
 
+	/// Like `subscribe_log::<RoundFinished>`, but yields only once the round funding tx is in the mempool.
+	pub fn subscribe_round_broadcast(&self) -> mpsc::UnboundedReceiver<RoundFinished> {
+		let mut finished = self.subscribe_log::<RoundFinished>();
+		let bitcoind = self.inner.bitcoind.clone();
+		let (tx, rx) = sync::mpsc::unbounded_channel();
+		tokio::spawn(async move {
+			while let Some(m) = finished.recv().await {
+				bitcoind.await_transaction(m.txid).await;
+				if tx.send(m).is_err() {
+					break;
+				}
+			}
+		});
+		rx
+	}
+
 	/// Wait for the first occurrence of the given log message type and return it.
 	pub async fn wait_for_log<L: LogMsg>(&self) -> L {
 		info!("Waiting for log {}", L::LOGID);
@@ -506,15 +548,12 @@ impl Captaind {
 	/// Wait until the vtxopool is ready
 	pub async fn wait_for_vtxopool(&self, ctx: &TestContext) {
 		info!("Waiting for VtxoPool...");
-		loop {
-			let vtxopool_state = self.inner.state.lock().vtxopool_state.clone();
-			if let VtxoPoolState::Ready(txid) = vtxopool_state {
-				info!("VtxoPool ready: waiting for tx {} propagation", txid);
-				ctx.await_transaction(txid).await;
-				return;
-			}
-			tokio::time::sleep(poll_interval()).await;
-		}
+		let txid = self.wait_for_state(|s| match s.vtxopool_state {
+			VtxoPoolState::Ready(txid) => Some(txid),
+			VtxoPoolState::NotReady => None,
+		}).await;
+		info!("VtxoPool ready: waiting for tx {} propagation", txid);
+		ctx.await_transaction(txid).await;
 	}
 
 	/// Snapshot the current vtxopool issuance txid (if any).
@@ -542,17 +581,21 @@ impl Captaind {
 		last: Option<Txid>,
 	) {
 		info!("Waiting for next VtxoPool issuance (last: {:?})...", last);
-		loop {
-			let vtxopool_state = self.inner.state.lock().vtxopool_state.clone();
-			if let VtxoPoolState::Ready(txid) = vtxopool_state {
-				if Some(txid) != last {
-					info!("VtxoPool issued: waiting for tx {} propagation", txid);
-					ctx.await_transaction(txid).await;
-					return;
-				}
-			}
-			tokio::time::sleep(poll_interval()).await;
-		}
+		let txid = self.wait_for_state(|s| match s.vtxopool_state {
+			VtxoPoolState::Ready(txid) if Some(txid) != last => Some(txid),
+			_ => None,
+		}).await;
+		info!("VtxoPool issued: waiting for tx {} propagation", txid);
+		ctx.await_transaction(txid).await;
+	}
+
+	/// Wait until captaind verified this many cosigners at its latest start.
+	pub async fn wait_for_cosigner_checks(&self, nb_cosigners: usize) -> CosignerChecks {
+		info!("Waiting for {} cosigner checks...", nb_cosigners);
+		self.wait_for_state(|s| {
+			let checks = &s.cosigner_checks;
+			(checks.ready.len() + checks.unavailable.len() >= nb_cosigners).then(|| checks.clone())
+		}).wait(wait_timeout()).await
 	}
 
 	/// Wait until synced to the given height.
@@ -561,37 +604,27 @@ impl Captaind {
 	/// generate blocks after an explicit `stop()` do not block forever.
 	pub async fn wait_for_sync_height(&self, height: BlockHeight) {
 		info!("Waiting for sync height {}...", height);
-		loop {
-			if self.inner.state.lock().sync_height >= height {
-				return;
+		self.wait_for_state(|s| {
+			if s.sync_height >= height {
+				return Some(());
 			}
 			if let Ok(state) = self.daemon_state.try_lock() {
 				if matches!(*state, DaemonState::Stopping | DaemonState::Stopped | DaemonState::Error) {
 					error!("Captaind {} is not running, skipping sync wait for height {}",
 						self.name, height,
 					);
-					return;
+					return Some(());
 				}
 			}
-			tokio::time::sleep(poll_interval()).await;
-		}
+			None
+		}).await
 	}
-}
 
-/// Serialize the config for captaind 0.9.0 and older, which read [[cln_array]].
-fn release_config_pre_091(cfg: &Config) -> anyhow::Result<String> {
-	let mut value = toml::Value::try_from(cfg).context("error serializing server config")?;
-	let table = value.as_table_mut().context("server config is not a table")?;
-	if let Some(mut cln) = table.remove("cln") {
-		cln.as_table_mut().context("cln config is not a table")?
-			.insert("priority".into(), toml::Value::Integer(1));
-		table.insert("cln_array".into(), toml::Value::Array(vec![cln]));
+	/// Runs `check` on the state each time a log line changes it.
+	async fn wait_for_state<T>(&self, mut check: impl FnMut(&State) -> Option<T>) -> T {
+		let changed = self.inner.state.lock().changed.clone();
+		wait_for_change(&changed, || check(&self.inner.state.lock())).await
 	}
-	// Releases before the board service read the trust depth from the old key.
-	if let Some(depth) = table.get("board_trust_confirmations").cloned() {
-		table.insert("required_board_confirmations".into(), depth);
-	}
-	Ok(toml::to_string_pretty(&value)?)
 }
 
 #[async_trait]
@@ -650,6 +683,7 @@ impl DaemonHelper for CaptaindHelper {
 	}
 
 	async fn prepare(&self) -> anyhow::Result<()> {
+		self.state.lock().cosigner_checks = CosignerChecks::default();
 		let mut first_run = false;
 
 		let data_dir = self.datadir();
@@ -661,16 +695,9 @@ impl DaemonHelper for CaptaindHelper {
 
 		let config_path = data_dir.join(CAPTAIND_CONFIG_FILE);
 		info!("Preparing to create configuration file at: {}", config_path.display());
-		// TODO: Remove once 0.9.1 has been released
-		if self.exec.lock().is_some() {
-			let s = release_config_pre_091(&self.cfg.lock())?;
-			fs::write(&config_path, s)
-				.with_context(|| format!("error writing server config to '{}'", config_path.display()))?;
-		} else {
-			let mut config_file = fs::File::create(&config_path).unwrap();
-			self.cfg.lock().write_into(&mut config_file)
-				.with_context(|| format!("error writing server config to '{}'", config_path.display()))?;
-		}
+		let mut config_file = fs::File::create(&config_path).unwrap();
+		self.cfg.lock().write_into(&mut config_file)
+			.with_context(|| format!("error writing server config to '{}'", config_path.display()))?;
 		info!("Configuration file successfully created at: {}", config_path.display());
 
 		if first_run {
@@ -688,12 +715,14 @@ impl DaemonHelper for CaptaindHelper {
 		Ok(())
 	}
 
+	fn init_log_handler(&self) -> Option<Box<dyn LogHandler>> {
+		Some(self.init_slog_handler())
+	}
+
 	async fn post_start(
 		&self,
-		log_handler_tx: &mpsc::Sender<Box<dyn LogHandler>>,
+		_log_handler_tx: &mpsc::Sender<Box<dyn LogHandler>>,
 	) -> anyhow::Result<()> {
-		log_handler_tx.send(self.init_slog_handler()).await.unwrap();
-
 		// create human-readable log file if we have our `slf` tool
 		spawn_slf_pipe(self.datadir()).await;
 

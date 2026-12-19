@@ -35,7 +35,7 @@ use bitcoin::Amount;
 use bitcoin::secp256k1::Keypair;
 use log::{debug, info, trace, warn};
 
-use ark::{ProtocolEncoding, Vtxo, VtxoId};
+use ark::{ProtocolEncoding, Vtxo, VtxoId, VtxoPolicy};
 use ark::vtxo::Full;
 use server_rpc::{protos, TryFromBytes, MAX_NB_VTXO_IDS};
 use server_rpc::protos::VtxoSpendState;
@@ -105,8 +105,9 @@ impl RecoveryReportEntry {
 /// Summary of a recovery scan over the mailboxes.
 ///
 /// `skipped` vs `failed` is the load-bearing distinction: a `skipped` VTXO was
-/// *decided* not to be spendable (spent, exited on-chain, or reported
-/// non-spendable), whereas a `failed` VTXO could not be decided due to an error.
+/// *decided* not to be spendable (spent, invalid, or reported non-spendable),
+/// whereas a `failed` VTXO could not be decided due to an error. A VTXO that
+/// was exited on-chain goes in `exited`, not in `skipped`.
 /// A non-empty `failed` or `foreign` set means funds may be missing, so it must
 /// not be taken for a complete recovery. Ids are kept (not counted) so a caller
 /// can log or retry the exact VTXOs.
@@ -396,8 +397,8 @@ impl Wallet {
 	///
 	/// A candidate's body is given when the mailbox message carried one;
 	/// otherwise it is fetched from the server. A body the mailbox carried is
-	/// validated before it is stored: an invalid one is dropped and reported
-	/// skipped.
+	/// validated before it is stored: an invalid one is dropped and the body is
+	/// fetched from the server instead.
 	///
 	/// A candidate already stored locked by `holder` was staged by an earlier
 	/// attempt, so its stored body is used. A candidate the wallet holds in any
@@ -436,9 +437,10 @@ impl Wallet {
 		let mut checked = Vec::with_capacity(unknown.len());
 		for (id, vtxo) in unknown {
 			if let Some(vtxo) = &vtxo {
+				// A bad copy says nothing about the vtxo, so the server's is fetched.
 				if let Err(VtxoValidationError::Invalid(e)) = self.validate_vtxo(vtxo).await {
-					warn!("Recovery vtxo {id} from the mailbox is invalid, skipping: {e}");
-					report.push_skipped(vtxo);
+					warn!("Recovery vtxo {id} from the mailbox is invalid, fetching it instead: {e}");
+					checked.push((id, None));
 					continue;
 				}
 			}
@@ -472,6 +474,20 @@ impl Wallet {
 
 		let mut owned = Vec::with_capacity(new.len());
 		for vtxo in new {
+			// A two-party htlc has no single owner key, so it can't be matched
+			// against our keychain; it is taken custody of through the htlc API.
+			let accept = match vtxo.policy() {
+				VtxoPolicy::Pubkey(_) => true,
+				VtxoPolicy::ServerHtlcSend(_) | VtxoPolicy::ServerHtlcSend_v0(_) => true,
+				VtxoPolicy::ServerHtlcRecv(_) | VtxoPolicy::ServerHtlcRecv_v0(_) => true,
+				VtxoPolicy::Htlc(_) => false,
+			};
+			if !accept {
+				warn!("Skipping VTXO with policy {} during recovery", vtxo.policy_type());
+				report.push_skipped(&vtxo);
+				continue;
+			}
+
 			match vtxo.user_pubkey().and_then(|pk| keypairs.get(&pk)) {
 				Some(_) => owned.push(vtxo),
 				None => report.push_foreign(&vtxo),

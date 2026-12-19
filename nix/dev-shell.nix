@@ -2,10 +2,12 @@
 }:
 let
 	bitcoinVersion = "32.1";
-	lightningVersion = "26.06.10";
+	lightningVersion = "26.12";
 	holdPluginRevision = "efc7d5f50470ed9d87b2b3b9c99c049da72de91a";
 	esploraElectrsRevision = "ef4417921511610fe8c9663020ce7b835cb1f14a";
 	mempoolElectrsRevision = "v3.3.0";
+	# cosignerd v0.4.0
+	cosignerdRevision = "cd254f7481188bc305c3c3c12832e8da09da66b1";
 
 	isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
 
@@ -96,15 +98,12 @@ let
 		version = lightningVersion;
 		src = pkgs.fetchurl {
 			url = "https://github.com/ElementsProject/lightning/releases/download/v${lightningVersion}/clightning-v${lightningVersion}.zip";
-			hash = "sha256-SRRWHm0QjazKAYPX5rOxwiTFgFl93Ls5cpnvWw/MMjA=";
+			hash = "sha256-gOJCzSY96AlXwfT3TCEHXbFaouo9xkBC+my2gvAgZKw=";
 		};
 		makeFlags = [ "VERSION=v${lightningVersion}" ];
 		postPatch = (old.postPatch or "") + ''
 			chmod +x devtools/blockreplace.py
 			patchShebangs devtools/blockreplace.py
-			# The v26.06.10 release zip has timestamps in the future, which
-			# makes make rerun ./configure forever.
-			find . -exec touch -h -d @1 {} +
 		'';
 		preInstall = ''
 			mkdir -p $out/libexec/c-lightning/plugins/
@@ -119,7 +118,7 @@ let
 			owner = "ElementsProject";
 			repo = "lightning";
 			rev = "v${lightningVersion}";
-			hash = "sha256-NMy7nr2xfP7JX2QY/zYvnxWQYtyhcb2uvqGljyTgYjM=";
+			hash = "sha256-Czv6lHmaUn8ODhbju7miqUFgZKPrr1xHP6LtUmoaCkc=";
 		};
 		buildAndTestSubdir = "plugins/grpc-plugin";
 		nativeBuildInputs = [ rustBuildToolchain pkgs.protobuf ];
@@ -157,6 +156,16 @@ let
 		"hold" = "${hold-invoice}/bin/hold";
 	};
 
+	# The daemons of the cosignerd release the snot crates in Cargo.lock come
+	# from: a lock bump that leaves cosignerdRevision behind fails here.
+	cosignerdPackages = let
+		cargoLock = builtins.fromTOML (builtins.readFile ../Cargo.lock);
+		locked = (lib.findFirst (p: p.name == "snot-protocol") null cargoLock.package).version;
+		daemons = (builtins.getFlake "gitlab:ark-bitcoin/cosignerd/${cosignerdRevision}").packages.${system};
+	in assert lib.assertMsg (daemons.cosignerd.version == locked)
+		"cosignerd ${cosignerdRevision} is ${daemons.cosignerd.version}, Cargo.lock has ${locked}";
+		daemons;
+
 	env = buildShell.env // {
 		POSTGRES_BINS = "${postgresql}/bin";
 		BITCOIND_EXEC = "${bitcoin}/bin/bitcoind";
@@ -166,6 +175,8 @@ let
 		LIGHTNINGD_DOCKER_IMAGE = if isDarwin then "docker.io/secondark/cln-hold:v${lightningVersion}-${builtins.substring 0 7 holdPluginRevision}" else null;
 		LIGHTNINGD_PLUGIN_DIR = if isDarwin then "/plugins" else "${cln-plugins}";
 		TOR_EXEC = "${pkgs.tor}/bin/tor";
+		COSIGNERD_EXEC = "${cosignerdPackages.cosignerd}/bin/cosignerd";
+		REGISTRYD_EXEC = "${cosignerdPackages.registryd}/bin/registryd";
 		# For CC crate to compile C code to WASM
 		CC_wasm32_unknown_unknown = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
 		AR_wasm32_unknown_unknown = "${pkgs.llvmPackages.bintools-unwrapped}/bin/llvm-ar";

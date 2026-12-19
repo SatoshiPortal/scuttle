@@ -86,7 +86,7 @@ impl Exit {
 	/// - [ExitError::InvalidFeeMargin] if `fee_margin` is not finite and non-negative, or scales
 	///   the fee out of range.
 	/// - [ExitError::UnknownVtxo] if a VTXO id isn't known to the wallet.
-	/// - [ExitError::DustLimit] if a VTXO is below the dust limit (it can't be exited).
+	/// - [ExitError::NonStandardVtxo] if a VTXO is non-standard, such as one below the dust limit.
 	/// - [ExitError::VtxoAlreadyExited] if a VTXO has already completed its exit.
 	/// - [ExitError::VtxoAlreadySpent] if a VTXO was already spent (e.g. forfeited in a round).
 	/// - [ExitError::VtxoSwept] if an output a VTXO's exit chain needs was spent on chain.
@@ -247,6 +247,40 @@ async fn placeholder_p2tr_address(wallet: &Wallet) -> anyhow::Result<Address, Ex
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	use bitcoin::{SignedAmount, Txid};
+	use bitcoin::hashes::Hash;
+	use bitcoin_ext::rpc::{MempoolEntryAncestorFees, MempoolEntryAncestors};
+
+	use crate::chain::MempoolAncestorInfo;
+	use crate::exit::{ChildState, FeeInfo};
+	use crate::onchain::MakeCpfpFees;
+
+	#[test]
+	fn just_broadcast_package_needs_no_bump() {
+		let fee_rate = FeeRate::from_sat_per_vb_u32(10);
+		// Weights that bitcoind rounds up to 201 vB and 153 vB.
+		let parent_weight = Weight::from_wu(801);
+		let child_weight = Weight::from_wu(609);
+		let total_fee = MakeCpfpFees::Effective(fee_rate).package_fee(parent_weight, child_weight);
+
+		let parent = MempoolEntryAncestors {
+			weight: parent_weight.to_wu(),
+			ancestor_size: parent_weight.to_vbytes_ceil(),
+			fees: MempoolEntryAncestorFees { modified: SignedAmount::ZERO, ancestor: SignedAmount::ZERO },
+		};
+		let child = MempoolEntryAncestors {
+			weight: child_weight.to_wu(),
+			ancestor_size: parent_weight.to_vbytes_ceil() + child_weight.to_vbytes_ceil(),
+			fees: MempoolEntryAncestorFees { modified: total_fee.to_signed().unwrap(), ancestor: total_fee.to_signed().unwrap() },
+		};
+		let info = MempoolAncestorInfo::from_bitcoind_entries(Txid::all_zeros(), &child, [&parent])
+			.unwrap();
+		let fee_info = FeeInfo { fee_rate: info.effective_fee_rate().unwrap(), total_fee };
+
+		// A package the wallet broadcast at the estimate's fee rate is not priced again.
+		assert_eq!(ChildState::InMempool(Some(fee_info)).required_cpfp_fees(fee_rate), None);
+	}
 
 	#[test]
 	fn canonical_child_weight_is_plausible() {

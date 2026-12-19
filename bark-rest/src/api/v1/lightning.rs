@@ -7,11 +7,13 @@ use axum::routing::{get, post};
 use axum::{debug_handler, Json, Router};
 use bitcoin::Amount;
 use anyhow::Context;
+use log::warn;
 use utoipa::OpenApi;
 
-use ark::lightning::Offer;
-use bark::LightningSendOptions;
+use ark::lightning::{Offer, PaymentHash};
+use bark::{LightningSendOptions, Wallet};
 use bark::actions::lightning::receive::LightningReceiveNotFound;
+use bark::movement::MovementId;
 use bark::lightning_invoice::Bolt11Invoice;
 use bark::lnurllib::lightning_address::LightningAddress;
 use bark::lnurllib::lnurl::LnUrl;
@@ -59,7 +61,7 @@ pub fn router() -> Router<Arc<ServerState>> {
 	summary = "Create a BOLT11 invoice",
 	request_body = bark_json::web::LightningInvoiceRequest,
 	responses(
-		(status = 200, description = "Returns the created invoice", body = bark_json::cli::InvoiceInfo),
+		(status = 200, description = "Returns the created invoice, its payment hash and expiry time", body = bark_json::cli::InvoiceInfo),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
 	description = "Generates a new BOLT11 invoice for the specified amount via the Ark server, \
@@ -83,9 +85,7 @@ pub async fn generate_invoice(
 		.build().await
 		.context("Failed to create invoice")?;
 
-	Ok(axum::Json(bark_json::cli::InvoiceInfo {
-		invoice: invoice.to_string(),
-	}))
+	Ok(axum::Json(bark_json::cli::InvoiceInfo::from(&invoice)))
 }
 
 #[utoipa::path(
@@ -94,7 +94,7 @@ pub async fn generate_invoice(
 	summary = "Create a BOLT11 invoice for an Ark address",
 	request_body = bark_json::web::LightningInvoiceForAddressRequest,
 	responses(
-		(status = 200, description = "Returns the created invoice", body = bark_json::cli::InvoiceInfo),
+		(status = 200, description = "Returns the created invoice, its payment hash and expiry time", body = bark_json::cli::InvoiceInfo),
 		(status = 400, description = "Bad request", body = error::BadRequestError),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
@@ -124,9 +124,7 @@ pub async fn generate_invoice_for_address(
 		.build().await
 		.context("Failed to create invoice for address")?;
 
-	Ok(axum::Json(bark_json::cli::InvoiceInfo {
-		invoice: invoice.to_string(),
-	}))
+	Ok(axum::Json(bark_json::cli::InvoiceInfo::from(&invoice)))
 }
 
 #[utoipa::path(
@@ -221,8 +219,8 @@ pub async fn get_send_status(
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
 	description = "Returns the statuses of all pending Lightning receives, ordered from oldest \
-		to newest. A receive is pending until its `finished_at` timestamp is set, indicating \
-		it has settled or been canceled.",
+		to newest. A receive is pending until it settles, fails, is canceled, or its invoice \
+		expires unpaid.",
 	tag = "lightning"
 )]
 #[debug_handler]
@@ -256,8 +254,9 @@ pub async fn list_receive_statuses(
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
 	description = "Cancels a pending Lightning receive identified by its payment hash or \
-		invoice string. The server will refuse cancellation if HTLC-recv VTXOs have already \
-		been granted. Bark also prevents cancellation when the preimage has been revealed.",
+		invoice string. Bark refuses the cancellation when HTLC-recv VTXOs have already been \
+		granted or when the preimage has been revealed. The cancellation is local: the Ark \
+		server does not cancel a hold invoice on request, so the invoice expires on its own.",
 	tag = "lightning"
 )]
 #[debug_handler]
@@ -290,8 +289,8 @@ pub async fn cancel_receive(
 	summary = "Send a Lightning payment",
 	request_body = bark_json::web::LightningPayRequest,
 	responses(
-		(status = 200, description = "Returns a success message and the payment \
-			hash", body = bark_json::web::LightningPayResponse),
+		(status = 200, description = "Returns a success message, the payment hash, and \
+			the ID of the movement that records the payment", body = bark_json::web::LightningPayResponse),
 		(status = 400, description = "The provided destination is not a valid \
 			BOLT11 invoice, BOLT12 offer, Lightning address, or LNURL", body = error::BadRequestError),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
@@ -333,8 +332,31 @@ pub async fn pay(
 		badarg!("argument is not a valid BOLT-11 invoice, BOLT-12 offer, Lightning address or LNURL");
 	};
 
+	let payment_hash = invoice.payment_hash();
 	Ok(axum::Json(bark_json::web::LightningPayResponse {
 		message: "Payment initiated successfully".to_string(),
-		payment_hash: Some(invoice.payment_hash()),
+		payment_hash: Some(payment_hash),
+		movement_id: send_movement_id(&wallet, payment_hash).await,
 	}))
+}
+
+/// The movement of the lightning send with the given payment hash.
+///
+/// Only call this after the payment has been initiated. A failed lookup is
+/// logged and gives `None`, so the response still reports the payment.
+pub(crate) async fn send_movement_id(
+	wallet: &Wallet,
+	payment_hash: PaymentHash,
+) -> Option<MovementId> {
+	match wallet.lightning_send_movement_id(payment_hash).await {
+		Ok(Some(id)) => Some(id),
+		Ok(None) => {
+			warn!("Lightning send {} has no movement", payment_hash);
+			None
+		},
+		Err(e) => {
+			warn!("Failed to look up the movement of lightning send {}: {:#}", payment_hash, e);
+			None
+		},
+	}
 }

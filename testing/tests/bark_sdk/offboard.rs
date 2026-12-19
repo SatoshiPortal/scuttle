@@ -7,6 +7,7 @@ use bitcoin::{Amount, FeeRate, Transaction, Txid, Witness};
 use bitcoin_ext::BlockDelta;
 use bitcoin_ext::rpc::RpcApi;
 
+use ark::offboard::OFFBOARD_TX_OFFBOARD_VOUT;
 use bark::actions::offboard::Progress;
 use bark::movement::{Movement, MovementStatus, PaymentMethod};
 use bark::vtxo::VtxoState;
@@ -136,6 +137,32 @@ impl captaind::proxy::ArkRpcProxy for LoseFirstFinishResponseProxy {
 	}
 }
 
+/// Lowers the value of the offboard output in each prepare_offboard
+/// response and counts the finish_offboard requests.
+#[derive(Clone, Default)]
+struct LowerOffboardOutputProxy(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl captaind::proxy::ArkRpcProxy for LowerOffboardOutputProxy {
+	async fn prepare_offboard(
+		&self, upstream: &mut ArkClient, req: protos::PrepareOffboardRequest,
+	) -> Result<protos::PrepareOffboardResponse, tonic::Status> {
+		let mut resp = upstream.prepare_offboard(req).await?.into_inner();
+		let mut tx = bitcoin::consensus::deserialize::<Transaction>(&resp.offboard_tx)
+			.expect("server sent a valid tx");
+		tx.output[OFFBOARD_TX_OFFBOARD_VOUT].value -= sat(1);
+		resp.offboard_tx = bitcoin::consensus::serialize(&tx);
+		Ok(resp)
+	}
+
+	async fn finish_offboard(
+		&self, upstream: &mut ArkClient, req: protos::FinishOffboardRequest,
+	) -> Result<protos::FinishOffboardResponse, tonic::Status> {
+		self.0.fetch_add(1, atomic::Ordering::Relaxed);
+		Ok(upstream.finish_offboard(req).await?.into_inner())
+	}
+}
+
 /// The offboard movement of the given wallet.
 async fn offboard_movement(wallet: &bark::Wallet) -> Movement {
 	let movements = wallet.history().await.expect("list movements").into_iter()
@@ -218,9 +245,35 @@ async fn offboard_rejects_unsigned_finish_response() {
 	// offboard settles like any other.
 	wallet.sync_pending_offboards().await.expect("sync pending offboards");
 	ctx.generate_blocks(1).await;
+	wallet.chain().invalidate_caches().await;
 	wallet.sync_pending_offboards().await.expect("sync pending offboards");
 	assert_eq!(offboard_movement(&wallet).await.status, MovementStatus::Successful);
 	assert_ne!(ctx.bitcoind().get_received_by_address(&address), Amount::ZERO);
+}
+
+/// The wallet refuses an offboard tx whose offboard output pays less than
+/// the requested amount. It sends no forfeit signatures and releases its
+/// VTXOs.
+#[tokio::test]
+async fn offboard_refuses_tx_with_lower_output_value() {
+	let ctx = TestContext::new("bark_sdk/offboard_refuses_tx_with_lower_output_value").await;
+	let srv = ctx.captaind("server").no_vtxo_pool().funded(btc(10)).create().await;
+	let finish_requests = LowerOffboardOutputProxy::default();
+	let proxy = srv.start_proxy_no_mailbox(finish_requests.clone()).await;
+	let wallet = ctx.bark_sdk("bark", &proxy)
+		.cfg(|c| c.daemon.manual_sync = true)
+		.boarded(sat(800_000))
+		.create().await;
+
+	let err = wallet.offboard_all(ctx.bitcoind().get_new_address()).await
+		.expect_err("the offboard tx with the lower output value should be refused");
+	let err = format!("{err:#}");
+	assert!(err.contains("received invalid offboard tx from server"), "unexpected error: {err}");
+	assert_eq!(finish_requests.0.load(atomic::Ordering::Relaxed), 0);
+
+	assert!(wallet.pending_offboards().await.expect("pending offboards").is_empty());
+	assert_eq!(offboard_movement(&wallet).await.status, MovementStatus::Failed);
+	assert_eq!(assert_balance_consistent(&wallet, false).await.spendable, sat(800_000));
 }
 
 /// A wallet whose finish_offboard request never reached the server comes
@@ -278,6 +331,7 @@ async fn offboard_recovers_expired_session_by_repreparing() {
 	);
 
 	ctx.generate_blocks(1).await;
+	wallet.chain().invalidate_caches().await;
 	wallet.sync_pending_offboards().await.expect("sync pending offboards");
 	assert_eq!(offboard_movement(&wallet).await.status, MovementStatus::Successful);
 	assert_ne!(ctx.bitcoind().get_received_by_address(&address), Amount::ZERO);
@@ -338,6 +392,7 @@ async fn offboard_rebroadcasts_evicted_tx_within_grace_period() {
 
 	// From here the offboard settles like any other.
 	ctx.generate_blocks(1).await;
+	wallet.chain().invalidate_caches().await;
 	wallet.sync_pending_offboards().await.expect("sync pending offboards");
 	assert_eq!(offboard_movement(&wallet).await.status, MovementStatus::Successful);
 	assert_ne!(ctx.bitcoind().get_received_by_address(&address), Amount::ZERO);
@@ -396,6 +451,7 @@ async fn offboard_reports_lost_tx_after_grace_period() {
 	// no re-broadcast, and the checkpoint and its locked vtxos stay
 	// exactly where they are.
 	bark_node.restart_wiping_mempool().await;
+	wallet.chain().invalidate_caches().await;
 	wallet.sync_pending_offboards().await.expect("sync pending offboards");
 
 	assert!(!bark_node.sync_client().get_raw_mempool().expect("mempool").contains(&txid),
@@ -456,6 +512,7 @@ async fn offboard_recovers_lost_finish_by_adopting_chain_tx() {
 
 	// From here the offboard settles like any other.
 	ctx.generate_blocks(1).await;
+	wallet.chain().invalidate_caches().await;
 	wallet.sync_pending_offboards().await.expect("sync pending offboards");
 	assert_eq!(offboard_movement(&wallet).await.status, MovementStatus::Successful);
 	assert_ne!(ctx.bitcoind().get_received_by_address(&address), Amount::ZERO);
@@ -592,6 +649,8 @@ async fn send_onchain_skips_expired_vtxos() {
 		.expect("board with a short expiry");
 	let expiring = board.vtxos[0];
 	ctx.generate_blocks(constants::BOARD_CONFIRMATIONS).await;
+	wallet.chain().invalidate_caches().await;
+
 	wallet.sync_pending_boards().await.unwrap();
 	let vtxo = wallet.get_vtxo_by_id(expiring).await.unwrap();
 	assert!(matches!(vtxo.state, VtxoState::Spendable), "board not registered: {:?}", vtxo.state);

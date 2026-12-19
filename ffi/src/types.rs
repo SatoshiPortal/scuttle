@@ -590,8 +590,9 @@ pub struct LightningSend {
 	/// Payment hash of the invoice being paid. Poll `lightning_send_state`
 	/// with it; for BOLT12 there is no invoice string to parse it from.
 	pub payment_hash: String,
-	/// Id of the `Movement` that records this send. `None` only for sends
-	/// checkpointed by a bark version that predates the field.
+	/// Id of the `Movement` that records this send. `None` until the send
+	/// has taken its first step, which locks the inputs and creates the
+	/// movement.
 	pub movement_id: Option<u32>,
 	/// Amount being paid, in sats (`payment_amount`).
 	pub amount_sats: u64,
@@ -608,7 +609,7 @@ impl From<bark::actions::lightning::pay::LightningSend> for LightningSend {
 	fn from(s: bark::actions::lightning::pay::LightningSend) -> Self {
 		Self {
 			payment_hash: s.invoice.payment_hash().to_string(),
-			movement_id: s.movement_id.map(|m| m.0),
+			movement_id: s.recorded_movement_id().map(|m| m.0),
 			invoice: s.invoice.to_string(),
 			amount_sats: s.payment_amount.to_sat(),
 			fee_sats: s.fee.to_sat(),
@@ -1009,12 +1010,18 @@ impl From<BarkPendingBoard> for PendingBoard {
 /// Destination for an externally funded board (e.g. a payjoin receive),
 /// mirroring `bark::BoardFundingSession`.
 ///
-/// The funding script commits to `user_pubkey` and `expiry_height`, so persist
-/// this record and pass it back unchanged to `board_psbt` once the funding
-/// PSBT is available — including on retries after the sender changes the
-/// transaction. Fund it right away: the board VTXO's lifetime started when
-/// the address was made, and once it expires the server can sweep the funding
-/// output alone.
+/// The funding script commits to `user_pubkey`, `expiry_height` and the
+/// ephemeral server pubkey in `session`, so pass this record unchanged to
+/// `board_psbt`.
+///
+/// The server keeps the board cosign session for a limited time and accepts
+/// one cosign request per session. Call `board_psbt` soon after
+/// `board_funding_address`. A changed funding transaction needs a new record.
+///
+/// Broadcast the funding transaction only after `board_psbt` returns. Until
+/// then there is no signed exit transaction: the wallet cannot spend coins
+/// sent to the address, and after `expiry_height` the server can sweep them
+/// alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
 	feature = "wasm-web",
@@ -1024,13 +1031,34 @@ impl From<BarkPendingBoard> for PendingBoard {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct BoardFundingInfo {
 	/// Address the funding transaction must pay. Informational only:
-	/// `board_psbt` rebuilds the funding script from `user_pubkey` and
-	/// `expiry_height` and does not read it.
+	/// `board_psbt` rebuilds the funding script from the other fields and
+	/// does not read it.
 	pub address: String,
 	/// Block height at which the board VTXO expires.
 	pub expiry_height: u32,
 	/// Hex-encoded wallet public key the board VTXO is locked to.
 	pub user_pubkey: String,
+	/// The server's board cosign session. Absent on a record made by
+	/// `legacy_board_funding_address`.
+	#[cfg_attr(feature = "wasm-web", tsify(optional))]
+	#[cfg_attr(feature = "uniffi", uniffi(default = None))]
+	#[serde(default)]
+	pub session: Option<BoardCosignSession>,
+}
+
+/// The ephemeral server key and nonce the server made for one board.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+	feature = "wasm-web",
+	derive(tsify::Tsify),
+	serde(rename_all = "camelCase")
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct BoardCosignSession {
+	/// Hex-encoded ephemeral server public key the funding script commits to.
+	pub ephemeral_server_pubkey: String,
+	/// Hex-encoded public nonce of the server for the exit transaction.
+	pub server_pub_nonce: String,
 }
 
 /// `bark::BoardFundingSession` keeps its fields private and only exposes them
@@ -1040,6 +1068,13 @@ struct BarkBoardFundingSession {
 	address: String,
 	user_pubkey: String,
 	expiry_height: u32,
+	session: Option<BarkBoardSession>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BarkBoardSession {
+	ephemeral_server_pubkey: String,
+	server_pub_nonce: String,
 }
 
 impl TryFrom<&bark::BoardFundingSession> for BoardFundingInfo {
@@ -1054,6 +1089,10 @@ impl TryFrom<&bark::BoardFundingSession> for BoardFundingInfo {
 			address: raw.address,
 			expiry_height: raw.expiry_height,
 			user_pubkey: raw.user_pubkey,
+			session: raw.session.map(|s| BoardCosignSession {
+				ephemeral_server_pubkey: s.ephemeral_server_pubkey,
+				server_pub_nonce: s.server_pub_nonce,
+			}),
 		})
 	}
 }
@@ -1066,6 +1105,10 @@ impl TryFrom<BoardFundingInfo> for bark::BoardFundingSession {
 			address: f.address,
 			user_pubkey: f.user_pubkey,
 			expiry_height: f.expiry_height,
+			session: f.session.map(|s| BarkBoardSession {
+				ephemeral_server_pubkey: s.ephemeral_server_pubkey,
+				server_pub_nonce: s.server_pub_nonce,
+			}),
 		};
 		let value = serde_json::to_value(raw)
 			.map_err(|e| format!("failed to encode board funding info: {}", e))?;
@@ -1261,6 +1304,8 @@ impl From<&ark::fees::FeeSchedule> for FeeSchedule {
 pub struct ArkInfo {
 	pub network: Network,
 	pub server_pubkey: String,
+	/// The public key that blinds unified mailbox IDs, hex-encoded.
+	pub mailbox_pubkey: String,
 	pub round_interval_secs: u64,
 	pub nb_round_nonces: u32,
 	pub vtxo_exit_delta: u32,
@@ -1278,6 +1323,11 @@ pub struct ArkInfo {
 	pub required_board_confirmations: u32,
 	pub max_user_invoice_cltv_delta: u16,
 	pub min_board_amount_sats: u64,
+	/// The largest board VTXO amount the Ark server cosigns, if it sets a
+	/// limit. Zero means boards are disabled.
+	pub max_board_amount_sats: Option<u64>,
+	/// The maximum number of input VTXOs of one offboard.
+	pub max_offboard_inputs: u32,
 	pub ln_receive_anti_dos_required: bool,
 	/// The server's fee schedule (board, offboard, refresh, lightning fees).
 	pub fee_schedule: FeeSchedule,
@@ -1286,6 +1336,15 @@ pub struct ArkInfo {
 	pub max_vtxo_exit_depth: u16,
 	/// Maximum number of outputs of a single round participation.
 	pub max_round_participation_outputs: u32,
+	/// The maximum number of input VTXOs of one round participation, if the
+	/// Ark server sets a limit.
+	pub max_round_participation_inputs: Option<u32>,
+	/// The maximum total amount of the outputs of one round participation, if
+	/// the Ark server sets a limit. Zero means round participation is
+	/// disabled.
+	pub max_round_amount_sats: Option<u64>,
+	/// The link to the Ark server's terms of service, if it has one.
+	pub tos_link: Option<String>,
 }
 
 impl From<&bark::ark::ArkInfo> for ArkInfo {
@@ -1301,6 +1360,7 @@ impl From<&bark::ark::ArkInfo> for ArkInfo {
 				_ => Network::Testnet,
 			},
 			server_pubkey: info.server_pubkey.serialize().as_hex().to_string(),
+			mailbox_pubkey: info.mailbox_pubkey.serialize().as_hex().to_string(),
 			round_interval_secs: info.round_interval.as_secs(),
 			nb_round_nonces: info.nb_round_nonces as u32,
 			vtxo_exit_delta: info.vtxo_exit_delta.to_u32(),
@@ -1312,11 +1372,17 @@ impl From<&bark::ark::ArkInfo> for ArkInfo {
 			required_board_confirmations: info.required_board_confirmations as u32,
 			max_user_invoice_cltv_delta: info.max_user_invoice_cltv_delta.to_u16(),
 			min_board_amount_sats: info.min_board_amount.to_sat(),
+			max_board_amount_sats: info.max_board_amount.map(|a| a.to_sat()),
+			max_offboard_inputs: u32::try_from(info.max_offboard_inputs).unwrap_or(u32::MAX),
 			ln_receive_anti_dos_required: info.ln_receive_anti_dos_required,
 			fee_schedule: (&info.fees).into(),
 			max_vtxo_exit_depth: info.max_vtxo_exit_depth,
 			max_round_participation_outputs: u32::try_from(info.max_round_participation_outputs)
 				.unwrap_or(u32::MAX),
+			max_round_participation_inputs: info.max_round_participation_inputs
+				.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+			max_round_amount_sats: info.max_round_amount.map(|a| a.to_sat()),
+			tos_link: info.tos_link.clone(),
 		}
 	}
 }
@@ -2113,7 +2179,8 @@ impl RemainingExitTransactions {
 // ============================================================================
 
 use bark::persist::models::{StoredRoundState, Unlocked};
-use bark::round::RoundFlowKind as BarkRoundFlowKind;
+use bark::refresh::MaintenanceRefresh as BarkMaintenanceRefresh;
+use bark::round::{RoundFlowKind as BarkRoundFlowKind, RoundStatus as BarkRoundStatus};
 
 /// Lifecycle phase of a round participation, mirroring
 /// `bark::round::RoundFlowKind`.
@@ -2195,6 +2262,72 @@ impl From<StoredRoundState<Unlocked>> for RoundState {
 	}
 }
 
+/// The status of a round the wallet joined, mirroring `bark::round::RoundStatus`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[cfg_attr(
+	feature = "wasm-web",
+	derive(tsify::Tsify),
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum RoundStatus {
+	/// The round succeeded and its funding transaction is confirmed.
+	Confirmed { funding_txid: String },
+	/// The round succeeded, but its funding transaction is not yet confirmed.
+	Unconfirmed { funding_txid: String },
+	/// The round did not finish yet.
+	Pending,
+	/// The round failed.
+	Failed { error: String },
+	/// The user canceled the round.
+	Canceled,
+}
+
+impl From<BarkRoundStatus> for RoundStatus {
+	fn from(s: BarkRoundStatus) -> Self {
+		match s {
+			BarkRoundStatus::Confirmed { funding_txid } => Self::Confirmed {
+				funding_txid: funding_txid.to_string(),
+			},
+			BarkRoundStatus::Unconfirmed { funding_txid } => Self::Unconfirmed {
+				funding_txid: funding_txid.to_string(),
+			},
+			BarkRoundStatus::Pending => Self::Pending,
+			BarkRoundStatus::Failed { error } => Self::Failed { error },
+			BarkRoundStatus::Canceled => Self::Canceled,
+		}
+	}
+}
+
+/// The refresh `maintenance_refresh` made, as the config's
+/// `auto_refresh_strategy` says. Mirrors `bark::refresh::MaintenanceRefresh`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+#[cfg_attr(
+	feature = "wasm-web",
+	derive(tsify::Tsify),
+)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum MaintenanceRefresh {
+	/// The wallet joined a round and signed the refresh itself. `status` is
+	/// the status the round ended in.
+	SelfSigned { status: RoundStatus },
+	/// The wallet submitted a delegated refresh for the next round.
+	/// `round_state_id` is the [`RoundState::id`] of its round state.
+	Delegated { round_state_id: u32 },
+}
+
+impl From<BarkMaintenanceRefresh> for MaintenanceRefresh {
+	fn from(r: BarkMaintenanceRefresh) -> Self {
+		match r {
+			BarkMaintenanceRefresh::SelfSigned(status) => Self::SelfSigned {
+				status: status.into(),
+			},
+			BarkMaintenanceRefresh::Delegated(id) => Self::Delegated { round_state_id: id.0 },
+		}
+	}
+}
+
 // ============================================================================
 // Recovery Types
 // ============================================================================
@@ -2271,7 +2404,7 @@ impl From<ImportVtxoArgs> for bark::ImportVtxoArgs {
 /// what was decided about it.
 ///
 /// `skipped` vs `failed` is the load-bearing distinction: a `skipped` VTXO was
-/// decided not to be spendable (spent, exited, or reported non-spendable),
+/// decided not to be spendable (spent, invalid, or reported non-spendable),
 /// while a `failed` one could not be decided because of an error, so its funds
 /// may still be missing. `failed` is retried by every sync while a seed
 /// recovery is in progress, and via `recover_vtxos`; an `abandoned` one was
@@ -2287,8 +2420,8 @@ impl From<ImportVtxoArgs> for bark::ImportVtxoArgs {
 pub struct RecoveryReport {
 	/// Spendable VTXOs that were successfully re-imported.
 	pub recovered: RecoveryBucket,
-	/// Deliberately left out: spent into a newer recovered VTXO, exited
-	/// on-chain, or reported non-spendable by the server.
+	/// Deliberately left out: reported spent or still in-flight by the server,
+	/// or invalid. A VTXO that was exited on-chain goes in `exited`.
 	pub skipped: RecoveryBucket,
 	/// No matching key could be derived within the gap limit (the configured
 	/// run of consecutive unused key indices, 250 by default). For a mailbox scan these are most likely this wallet's
@@ -3261,6 +3394,35 @@ mod tests {
 		assert_eq!(v["type"], serde_json::json!("unsigned"));
 	}
 
+	#[test]
+	fn maintenance_refresh_serde_tags() {
+		let txid: bitcoin::Txid = "01".repeat(32).parse().unwrap();
+		let r: MaintenanceRefresh = BarkMaintenanceRefresh::SelfSigned(
+			BarkRoundStatus::Confirmed { funding_txid: txid },
+		).into();
+		let v = serde_json::to_value(r).unwrap();
+		assert_eq!(v["type"], serde_json::json!("self-signed"));
+		assert_eq!(v["status"]["type"], serde_json::json!("confirmed"));
+		assert_eq!(v["status"]["fundingTxid"], serde_json::json!(txid.to_string()));
+
+		let id = bark::persist::models::RoundStateId(7);
+		let v = serde_json::to_value(MaintenanceRefresh::from(BarkMaintenanceRefresh::Delegated(id)))
+			.unwrap();
+		assert_eq!(v["type"], serde_json::json!("delegated"));
+		assert_eq!(v["roundStateId"], serde_json::json!(7));
+
+		let cases = [
+			(BarkRoundStatus::Unconfirmed { funding_txid: txid }, "unconfirmed"),
+			(BarkRoundStatus::Pending, "pending"),
+			(BarkRoundStatus::Failed { error: "boom".into() }, "failed"),
+			(BarkRoundStatus::Canceled, "canceled"),
+		];
+		for (status, tag) in cases {
+			let v = serde_json::to_value(RoundStatus::from(status)).unwrap();
+			assert_eq!(v["type"], serde_json::json!(tag));
+		}
+	}
+
 	/// Upstream returns a map; the FFI list follows the request order,
 	/// skipping duplicates, and keeps anything the request did not name.
 	#[test]
@@ -3724,6 +3886,7 @@ mod tests {
 			address: address.to_string(),
 			expiry_height: 1_234,
 			user_pubkey: pubkey.to_string(),
+			session: None,
 		};
 		(info, address)
 	}
@@ -3737,6 +3900,32 @@ mod tests {
 		assert_eq!(upstream.address(), &address);
 		assert_eq!(upstream.expiry_height().to_u32(), 1_234);
 		assert_eq!(BoardFundingInfo::try_from(&upstream).unwrap(), info);
+	}
+
+	/// The funding script commits to the ephemeral server pubkey, so
+	/// `board_psbt` needs the session of the record it gets back.
+	#[test]
+	fn board_funding_info_keeps_the_board_cosign_session() {
+		use ark::ProtocolEncoding;
+		use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
+
+		let (info, _) = board_funding_info();
+		let ephemeral = Keypair::from_secret_key(
+			&Secp256k1::new(), &SecretKey::from_slice(&[8; 32]).unwrap(),
+		);
+		let (_, server_pub_nonce) = ark::musig::nonce_pair(&ephemeral);
+		let upstream: bark::BoardFundingSession = serde_json::from_value(serde_json::json!({
+			"address": info.address,
+			"user_pubkey": info.user_pubkey,
+			"expiry_height": info.expiry_height,
+			"session": {
+				"ephemeral_server_pubkey": ephemeral.public_key().to_string(),
+				"server_pub_nonce": server_pub_nonce.serialize_hex(),
+			},
+		})).unwrap();
+
+		let info = BoardFundingInfo::try_from(&upstream).unwrap();
+		assert_eq!(bark::BoardFundingSession::try_from(info).unwrap(), upstream);
 	}
 
 	#[test]

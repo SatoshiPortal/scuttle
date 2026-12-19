@@ -816,7 +816,7 @@ pub(super) fn htlc_terms(policy: &VtxoPolicy) -> Option<(PaymentHash, BlockHeigh
 		VtxoPolicy::ServerHtlcSend_v0(p) => Some((p.payment_hash, p.htlc_expiry, true)),
 		VtxoPolicy::ServerHtlcRecv(p) => Some((p.payment_hash, p.htlc_expiry, false)),
 		VtxoPolicy::ServerHtlcRecv_v0(p) => Some((p.payment_hash, p.htlc_expiry, false)),
-		VtxoPolicy::Pubkey(_) => None,
+		VtxoPolicy::Pubkey(_) | VtxoPolicy::Htlc(_) => None,
 	}
 }
 

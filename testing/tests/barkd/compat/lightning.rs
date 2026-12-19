@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use bark_json::cli::LightningSendStateKind;
 
-use ark_testing::{btc, lightning_test, require_bark_version, sat, Captaind, TestContext};
+use ark_testing::{btc, is_bark_version, lightning_test, require_bark_version, sat, Captaind, TestContext};
 use ark_testing::constants::BOARD_CONFIRMATIONS;
 use ark_testing::context::LightningPaymentSetup;
 use ark_testing::daemon::captaind::{self, ArkClient};
 use ark_testing::util::{action_drive_factor, FutureExt, poll_interval};
-use ark::lightning::Invoice;
+use ark::lightning::{Invoice, PaymentHash};
+use bark::lightning_invoice::Bolt11Invoice;
 use bark_rest_client::apis::{lightning_api, Error};
 use bark_rest_client::models::{LightningInvoiceRequest, LightningPayRequest};
 use server::database::Db;
@@ -174,6 +175,35 @@ async fn removes_expired_lightning_receive() {
 	}.wait_millis(30_000).await;
 }
 
+/// `POST /lightning/receives/invoice` returns the payment hash and expiry
+/// time of the new invoice, and the receive can be looked up by that hash.
+#[tokio::test]
+async fn invoice_returns_payment_hash_and_expiry() {
+	require_bark_version!(> "0.9.1");
+
+	let ctx = TestContext::new("barkd/invoice_returns_payment_hash_and_expiry").await;
+	let lightning = ctx.new_lightning_setup("lightningd").await;
+	let srv = ctx.captaind("server").lightningd(&lightning.internal).funded(btc(10)).create().await;
+	let barkd = ctx.barkd("barkd", &srv).create().await;
+
+	let config = barkd.client_config();
+	let req = LightningInvoiceRequest {
+		amount_sat: 500_000, description: None, expiry_secs: Some(300), token: None,
+	};
+	let info = lightning_api::generate_invoice(&config, req).await.unwrap();
+	let invoice = Bolt11Invoice::from_str(&info.invoice).unwrap();
+
+	let payment_hash = info.payment_hash.expect("response has a payment hash");
+	assert_eq!(payment_hash, PaymentHash::from(&invoice));
+	let expires_at = info.expires_at.expect("response has an expiry time");
+	let created_at = invoice.duration_since_epoch().as_secs() as i64;
+	assert_eq!(expires_at.as_second(), created_at + 300);
+
+	let receive = lightning_api::get_receive_status(&config, &payment_hash.to_string()).await
+		.expect("receive is found by the returned payment hash");
+	assert_eq!(receive.invoice, info.invoice);
+}
+
 /// `GET /lightning/sends/{identifier}` reports `unknown` for a payment
 /// hash the wallet has never seen and rejects invalid identifiers.
 #[tokio::test]
@@ -239,15 +269,28 @@ async fn pay_with_retry_for() {
 	// Above the maximum is capped to it.
 	let pay_invoice = lightning.external.invoice(Some(btc(0.1)), "pay", "pay").await;
 	let resp = lightning_api::pay(&config, LightningPayRequest {
-		destination: pay_invoice,
+		destination: pay_invoice.clone(),
 		amount_sat: None,
 		comment: None,
 		retry_for_secs: Some(max + 1),
 	}).await.expect("lightning pay");
 
 	let send_invoice = lightning.external.invoice(Some(btc(0.1)), "send", "send").await;
-	barkd.pay_lightning(&send_invoice, Some(max - 2)).await;
+	let send_resp = barkd.pay_lightning(&send_invoice, Some(max - 2)).await;
 	let send_payment_hash = Invoice::from_str(&send_invoice).expect("invoice").payment_hash();
+
+	// Both endpoints return the movement that records the payment.
+	if is_bark_version!(> "0.9.1") {
+		for (invoice, movement_id) in [
+			(&pay_invoice, resp.movement_id),
+			(&send_invoice, send_resp.movement_id),
+		] {
+			let movement_id = movement_id.expect("a lightning payment returns its movement");
+			let history = barkd.history(Some("invoice"), Some(invoice)).await;
+			assert_eq!(history.len(), 1, "one movement should pay the invoice");
+			assert_eq!(history[0].id, movement_id);
+		}
+	}
 
 	for (payment_hash, retry_for_secs) in [
 		(resp.payment_hash.expect("payment hash"), max),

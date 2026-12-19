@@ -212,7 +212,7 @@ async fn nursery_reports_chunk_fee_rate() {
 		.call("getmempoolentry", &[json!(child_txid)])
 		.expect("server bitcoind has the child");
 	let child_ancestor_kwu = FeeRate::from_amount_and_weight_ceil(
-		child_entry.fees.ancestor, Weight::from_vb(child_entry.ancestor_size).unwrap(),
+		child_entry.fees.ancestor.to_unsigned().unwrap(), Weight::from_vb(child_entry.ancestor_size).unwrap(),
 	).unwrap().to_sat_per_kwu();
 	assert!(with_grandchild > child_ancestor_kwu);
 }
@@ -281,7 +281,7 @@ async fn wallet_txs_keep_a_change_output() {
 	ctx.generate_blocks(BOARD_CONFIRMATIONS).await;
 	bark.sync().await;
 
-	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
+	let mut log_round_finished = srv.subscribe_round_broadcast();
 	ctx.refresh_all(&srv, &[&bark]).await;
 	let funding_txid = log_round_finished.recv().wait(Duration::from_secs(30)).await
 		.expect("timed out waiting for the round").txid;

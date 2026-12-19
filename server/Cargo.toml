@@ -1,6 +1,6 @@
 [package]
 name = "bark-server"
-version = "0.9.1"
+version = "0.9.3"
 license = "MIT"
 authors = [ "Team Second <hello@second.tech>" ]
 repository = "https://gitlab.com/ark-bitcoin/bark"
@@ -32,8 +32,7 @@ anyhow.workspace = true
 serde.workspace = true
 
 # INTERNAL
-snot-protocol = { git = "https://github.com/SatoshiPortal/cosignerd.git", rev = "3676d8fec49b9496ff1a76afbf095d0ced8fad9c" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+scuttle-snot-protocol = { package = "snot-protocol", git = "https://github.com/SatoshiPortal/cosignerd.git", rev = "3676d8fec49b9496ff1a76afbf095d0ced8fad9c" }
 thiserror.workspace = true
 tokio-postgres.workspace = true
 bytes.workspace = true
@@ -66,6 +65,15 @@ bdk_bitcoind_rpc.workspace = true
 bitcoind-async-client.workspace = true
 
 lightning.workspace = true
+
+snot-protocol.workspace = true
+snot-cosignerd-client.workspace = true
+snot-registry-client.workspace = true
+# TLS for the cosigner client: rustls with ring and the webpki roots, like tonic.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
+reqwest-middleware = "0.5"
 
 tonic = { workspace = true, features = ["tls-ring"] }
 tonic-health.workspace = true

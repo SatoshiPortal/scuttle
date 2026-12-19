@@ -156,7 +156,7 @@ use ark::vtxo::policy::signing::VtxoSigner;
 use bitcoin_ext::{BlockHeight, P2TR_DUST, TxStatus};
 
 use crate::Wallet;
-use crate::chain::ChainSource;
+use crate::chain::CachedChainSource;
 use crate::exit::bdk::should_rbf;
 use crate::exit::transaction_manager::ExitTransactionManager;
 use crate::onchain::{MakeCpfpFees, DEFAULT_INCREMENTAL_RELAY_FEE};
@@ -168,7 +168,7 @@ use crate::persist::BarkPersister;
 use crate::persist::models::StoredExit;
 use crate::psbtext::PsbtInputExt;
 use crate::subsystem::{ExitMovement, Subsystem};
-use crate::vtxo::VtxoStateKind;
+use crate::vtxo::{VtxoState, VtxoStateKind};
 
 /// What is known about the CPFP child of a pending exit transaction.
 pub(crate) enum ChildState {
@@ -213,7 +213,7 @@ struct UnconfirmedExitParents {
 pub(crate) struct ExitInner {
 	tx_manager: ExitTransactionManager,
 	persister: Arc<dyn BarkPersister>,
-	chain_source: Arc<ChainSource>,
+	chain_source: Arc<CachedChainSource>,
 	movement_manager: Arc<MovementManager>,
 
 	exit_vtxos: Vec<ExitVtxo>,
@@ -463,7 +463,7 @@ pub struct Exit {
 impl Exit {
 	pub(crate) async fn new(
 		persister: Arc<dyn BarkPersister>,
-		chain_source: Arc<ChainSource>,
+		chain_source: Arc<CachedChainSource>,
 		movement_manager: Arc<MovementManager>,
 	) -> anyhow::Result<Exit> {
 		let tx_manager = ExitTransactionManager::new(persister.clone(), chain_source.clone())?;
@@ -580,6 +580,26 @@ impl Exit {
 		guard.exit_statuses(entries, include_history, include_transactions).await
 	}
 
+	/// Moves an Exited VTXO without a stored exit back to Spendable, unless an exit was
+	/// started for it meanwhile. Returns whether it was released.
+	///
+	/// Holds the exit lock, so no exit can be started for it concurrently.
+	pub(crate) async fn release_vtxo_without_exit(&self, vtxo_id: VtxoId) -> anyhow::Result<bool> {
+		let guard = self.inner.write().await;
+		if guard.exit_vtxos.iter().any(|ev| ev.id() == vtxo_id) {
+			return Ok(false);
+		}
+		// A canceled entry predates the claim, see Wallet::sync_force_exited_vtxos.
+		let entry = guard.persister.get_exit_vtxo_entry(&vtxo_id).await?;
+		if entry.is_some_and(|e| e.state.kind() != ExitStateKind::Canceled) {
+			return Ok(false);
+		}
+		guard.persister.update_vtxo_states_checked(
+			&[vtxo_id], VtxoState::Spendable, &[VtxoStateKind::Exited],
+		).await?;
+		Ok(true)
+	}
+
 	/// Returns whether a VTXO has an active or completed unilateral exit.
 	pub async fn is_exiting(&self, vtxo_id: VtxoId) -> bool {
 		let guard = self.inner.read().await;
@@ -683,10 +703,14 @@ impl Exit {
 	/// Cancels the unilateral exit for the given VTXO.
 	///
 	/// Only exits still in their abortable window can be canceled — i.e. before the *final* exit
-	/// transaction has been broadcast (see [ExitState::is_cancelable]); shared ancestor
-	/// transactions may already be on-chain. Because starting an exit never touches the VTXO,
-	/// there's nothing to undo on the VTXO side: it stays spendable and a fresh exit can be
-	/// started for it later.
+	/// transaction, which funds the VTXO, has been broadcast (see [ExitState::is_cancelable]);
+	/// shared ancestor transactions may already be on-chain. Because starting an exit never
+	/// touches the VTXO, there's nothing to undo on the VTXO side: it stays spendable and a fresh
+	/// exit can be started for it later.
+	///
+	/// An exit adopted by [Wallet::sync_force_exited_vtxos] can't be canceled, as its final
+	/// transaction is on-chain already. Should that transaction leave the chain, a cancel
+	/// succeeds and that scan releases the VTXO.
 	///
 	/// Canceling an already-canceled exit is a no-op, so retries are safe.
 	///
@@ -902,8 +926,10 @@ impl Exit {
 	/// Returns one [ExitCpfpRequest] for each exit transaction that needs a CPFP child.
 	///
 	/// A request with `rbf_requirement = None` means no CPFP exists yet. A request with
-	/// `rbf_requirement = Some(...)` means a third-party CPFP is already in the mempool;
-	/// the caller can optionally provide a replacement with a higher fee rate.
+	/// `rbf_requirement = Some(...)` means a CPFP child is already in the mempool,
+	/// provided earlier by the caller or by a third party. If its fee rate is high
+	/// enough, nothing needs to be done. Otherwise the caller can provide a replacement
+	/// that follows the RBF rules.
 	/// Call [Exit::provide_cpfp_tx] to submit the child.
 	pub async fn exits_needing_cpfp(&self) -> Vec<ExitCpfpRequest> {
 		let guard = self.inner.read().await;
