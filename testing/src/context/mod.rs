@@ -1,4 +1,5 @@
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -30,9 +31,11 @@ use tonic::transport::Uri;
 
 use bitcoind_async_client::traits::Reader;
 
+use crate::bark::BoardWait;
 use crate::daemon::bitcoind::BitcoindRpcHandle;
 use crate::daemon::bitcoind::snapshot;
 use crate::daemon::captaind::proxy::ArkRpcProxyServer;
+use crate::daemon::cosignerd::{self, Registryd, RegistrydConfig};
 use crate::ports::pick_port;
 use crate::postgres::{self, PostgresDatabaseManager};
 use crate::util::{
@@ -45,6 +48,10 @@ use crate::{
 };
 
 pub mod builders;
+
+/// How long [TestContext::await_mempool_sync] waits for a tx to propagate.
+const MEMPOOL_SYNC_TIMEOUT: Duration = Duration::from_secs(1);
+const MEMPOOL_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub struct LightningPaymentSetup {
 	pub external: Lightningd,
@@ -83,9 +90,13 @@ impl LightningPaymentSetup {
 
 pub trait ToArkUrl {
 	fn ark_url(&self) -> String;
+
+	/// The bitcoind this server runs on, if known.
+	fn server_bitcoind(&self) -> Option<Arc<Bitcoind>> { None }
 }
 impl ToArkUrl for Captaind {
 	fn ark_url(&self) -> String { self.ark_url() }
+	fn server_bitcoind(&self) -> Option<Arc<Bitcoind>> { Some(self.bitcoind_arc()) }
 }
 impl ToArkUrl for String {
 	fn ark_url(&self) -> String { self.clone() }
@@ -98,6 +109,7 @@ impl ToArkUrl for ArkRpcProxyServer {
 }
 impl<T: ToArkUrl> ToArkUrl for Arc<T> {
 	fn ark_url(&self) -> String { <T as ToArkUrl>::ark_url(self.as_ref()) }
+	fn server_bitcoind(&self) -> Option<Arc<Bitcoind>> { self.as_ref().server_bitcoind() }
 }
 
 pub struct TestContext {
@@ -381,6 +393,26 @@ impl TestContext {
 			.request_database(db_name).await
 	}
 
+	/// A registryd that accepts cosigners on plain http.
+	pub async fn registryd(&self, name: impl AsRef<str>) -> Registryd {
+		let name = name.as_ref();
+		let db = self.new_postgres(&format!("{}/{}", self.test_name, name)).await;
+		let cfg = RegistrydConfig {
+			database_url: cosignerd::database_url(&db),
+			// cosigners listen on plain http at 127.0.0.1
+			allow_insecure: true,
+			// set when it starts
+			listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+		};
+		let ret = Registryd::new(name, self.datadir.join(name), cfg);
+		ret.start().await.expect("registryd failed to start");
+		ret
+	}
+
+	pub fn cosignerd(&self, name: impl AsRef<str>) -> builders::CosignerdBuilder<'_> {
+		builders::CosignerdBuilder::new(self, name)
+	}
+
 	async fn captaind_default_cfg(
 		&self,
 		name: impl AsRef<str>,
@@ -498,6 +530,7 @@ impl TestContext {
 			},
 			postgres: postgres_cfg,
 			cln,
+			cosigners: None,
 			cln_reconnect_interval: Duration::from_secs(10),
 			invoice_check_interval: Duration::from_secs(3),
 			cln_xpay_timeout: Duration::from_secs(5),
@@ -838,6 +871,13 @@ impl TestContext {
 		join!(bitcoinds, electrs, captainds);
 	}
 
+	pub fn board_wait(&self, srv: &dyn ToArkUrl) -> BoardWait {
+		BoardWait {
+			server_bitcoind: srv.server_bitcoind(),
+			esplora_url: self.electrs.as_ref().map(|e| e.rest_url()),
+		}
+	}
+
 	/// Waits for the given transaction ID to be available in both the central bitcoind and electrs
 	pub async fn await_transaction(&self, txid: Txid) {
 		let bitcoin = async move {
@@ -889,8 +929,7 @@ impl TestContext {
 	/// Generated a block using the central bitcoind and ensures that electrs is synced with it.
 	/// Returns the new block height.
 	pub async fn generate_blocks(&self, block_num: u32) -> BlockHeight {
-		// Give transactions time to propagate
-		tokio::time::sleep(Duration::from_millis(1000)).await;
+		self.await_mempool_sync().await;
 
 		self.bitcoind().generate(block_num).await;
 
@@ -908,10 +947,42 @@ impl TestContext {
 	/// creates board vtxos, so a wallet synced after this sees them.
 	pub async fn await_watchmands_sync(&self, tip: BlockHeight) {
 		let captainds = self.captainds.lock().unwrap().clone();
-		for srv in captainds {
-			if let Some(watchmand) = srv.try_watchmand() {
-				watchmand.wait_for_sync_height(tip).await;
+		join_all(captainds.iter().filter_map(|srv| srv.try_watchmand())
+			.map(|watchmand| watchmand.wait_for_sync_height(tip))
+		).await;
+	}
+
+	/// Waits until the central bitcoind has the mempool txs of every secondary
+	/// bitcoind, so a block mined next includes them. Gives up on a tx after
+	/// [MEMPOOL_SYNC_TIMEOUT], because the central node can reject a tx that a
+	/// secondary node accepted.
+	pub async fn await_mempool_sync(&self) {
+		let Some(central) = self.bitcoind.as_ref() else { return };
+		let bitcoinds = self.secondary_bitcoinds.lock().unwrap().clone();
+		if bitcoinds.is_empty() {
+			return;
+		}
+		let central = central.sync_client();
+		let mut missing = HashSet::new();
+		for b in &bitcoinds {
+			// Node was shut down mid-test (e.g. server restart tests).
+			if let Ok(txids) = b.client().get_raw_mempool() {
+				missing.extend(txids);
 			}
+		}
+		let deadline = Instant::now() + MEMPOOL_SYNC_TIMEOUT;
+		loop {
+			let central_mempool = central.get_raw_mempool().expect("getrawmempool on ctx bitcoind")
+				.into_iter().collect::<HashSet<_>>();
+			missing.retain(|txid| !central_mempool.contains(txid));
+			if missing.is_empty() {
+				return;
+			}
+			if Instant::now() > deadline {
+				debug!("Mining without txs the ctx bitcoind did not get: {:?}", missing);
+				return;
+			}
+			tokio::time::sleep(MEMPOOL_SYNC_POLL_INTERVAL).await;
 		}
 	}
 
@@ -937,6 +1008,11 @@ impl TestContext {
 		// returned so we don't count an unrelated Board movement's
 		// notification as one of ours.
 		let mut movements = wallet.subscribe_notifications().movements();
+
+		// The board expiry is computed from the tip, which the test may have moved.
+		// The server checks the expiry against its own tip, so it must catch up first.
+		self.await_block_count_sync().await;
+		wallet.chain().invalidate_caches().await;
 
 		let mut pending = std::collections::HashSet::new();
 		let mut vtxo_ids = Vec::with_capacity(amounts.len());

@@ -5,39 +5,42 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bitcoin::{Amount, Network};
+use bitcoin::secp256k1::PublicKey;
 use bitcoin::secp256k1::rand::{self, RngCore};
 use log::info;
 use tokio::process::Command;
 
+use ark::lightning::{PaymentHash, Preimage};
 use bark_json::cli::{
 	ArkInfo, Balance, ExitProgressResponse, ExitTransactionStatus,
 	InvoiceInfo, LightningReceiveInfo, NextRoundStart, PendingBoardInfo,
 };
 use bark_json::cli::onchain::{Address, OnchainBalance};
 use bark_json::notifications::WalletNotification;
-use bark_json::primitives::{UtxoInfo, WalletTxInfo, WalletVtxoInfo};
+use bark_json::primitives::{UtxoInfo, VtxoInfo, WalletTxInfo, WalletVtxoInfo};
 use bark_json::exit::presign::PresignedExits;
 use bark_json::web::{
 	BarkNetwork, Bip321UriRequest, Bip321UriResponse, BitcoindAuth, ChainSourceConfig,
 	ConnectedResponse, CreateWalletRequest, EncodedVtxoResponse, ExitStartResponse,
-	FeeEstimateResponse, ImportVtxoRequest, MailboxSyncResponse, OnchainFeeRatesResponse,
-	PendingRoundInfo, TipResponse,
+	FeeEstimateResponse, HtlcClaimRequest, HtlcCreateRequest, HtlcVtxoInfo, ImportVtxoRequest,
+	MailboxSyncResponse, OnchainFeeRatesResponse, PendingRoundInfo, TipResponse,
 };
 use bark_rest::auth::AuthToken;
 use bark_rest_client::apis::configuration::Configuration;
 use bark_rest_client::apis::{
-	bitcoin_api, boards_api, default_api, exits_api, fees_api, history_api,
+	bitcoin_api, boards_api, default_api, exits_api, fees_api, history_api, htlcs_api,
 	lightning_api, notifications_api, onchain_api, wallet_api,
 };
 use bark_rest_client::models::{
 	BoardRequest, DelegatedRefreshRequest, ExitClaimAllRequest, ExitClaimVtxosRequest,
 	ExitPresignRequest, ExitProgressRequest, ExitStartRequest, LightningInvoiceRequest,
 	OffboardAllRequest, RemainingExitTransactions,
-	RefreshRequest, SendOnchainRequest, SendRequest, WaitNotificationResponse,
+	RefreshRequest, SendOnchainRequest, SendRequest, SendResponse, WaitNotificationResponse,
 };
 use futures::{Stream, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 use crate::{Bitcoind, Daemon, DaemonHelper};
+use crate::bark::BoardWait;
 use crate::constants::env::{BARKD_EXEC, BARK_TOKIO_WORKER_THREADS};
 use crate::ports::pick_port;
 use crate::util::{poll_interval, resolve_path};
@@ -72,6 +75,8 @@ pub struct BarkdHelper {
 	chain_source: BarkdChainSource,
 	/// Optional dedicated bitcoind kept alive for the duration of the test.
 	_bitcoind: Option<Bitcoind>,
+	/// Where a board's funding tx must show up before the board call returns.
+	board_wait: parking_lot::Mutex<BoardWait>,
 	port: parking_lot::Mutex<u16>,
 	auth_token: AuthToken,
 	/// Extra environment variables passed to the spawned barkd process.
@@ -109,6 +114,7 @@ impl Barkd {
 			ark_server_url,
 			chain_source,
 			_bitcoind: bitcoind,
+			board_wait: parking_lot::Mutex::new(BoardWait::default()),
 			port: parking_lot::Mutex::new(0),
 			auth_token: AuthToken::new(secret),
 			env: parking_lot::Mutex::new(HashMap::new()),
@@ -121,6 +127,15 @@ impl Barkd {
 	/// Must be called before [`Daemon::start`].
 	pub fn set_env(&self, key: impl Into<String>, value: impl Into<String>) {
 		self.inner.env.lock().insert(key.into(), value.into());
+	}
+
+	pub fn set_board_wait(&self, wait: BoardWait) {
+		*self.inner.board_wait.lock() = wait;
+	}
+
+	async fn await_board_tx(&self, txid: bitcoin::Txid) {
+		let wait = self.inner.board_wait.lock().clone();
+		wait.await_tx(txid).await;
 	}
 
 	pub fn datadir(&self) -> PathBuf {
@@ -284,7 +299,7 @@ impl Barkd {
 	/// invoice. `retry_for_secs` is how long the server keeps trying to pay,
 	/// `None` for its default. The REST send does not wait for the payment to
 	/// resolve, so callers should drive resolution with [`Barkd::sync`].
-	pub async fn pay_lightning(&self, invoice: &str, retry_for_secs: Option<u64>) {
+	pub async fn pay_lightning(&self, invoice: &str, retry_for_secs: Option<u64>) -> SendResponse {
 		let config = self.client_config();
 		wallet_api::send(&config, SendRequest {
 			destination: invoice.to_string(),
@@ -292,7 +307,7 @@ impl Barkd {
 			comment: None,
 			retry_for_secs,
 			method: None,
-		}).await.expect("barkd lightning send failed");
+		}).await.expect("barkd lightning send failed")
 	}
 
 	/// Offboard `amount` to a Bitcoin `destination` address (send-onchain),
@@ -502,24 +517,25 @@ impl Barkd {
 	pub async fn board_all(&self) -> PendingBoardInfo {
 		info!("{}: Boarding all on-chain funds via REST", self.name);
 		let config = self.client_config();
-		boards_api::board_all(&config).await
-			.expect("barkd board_all failed")
+		let board = boards_api::board_all(&config).await
+			.expect("barkd board_all failed");
+		self.await_board_tx(board.funding_tx.txid).await;
+		board
 	}
 
 	/// Board the specified amount into Ark.
 	pub async fn board_amount(&self, amount: Amount) -> PendingBoardInfo {
-		tokio::time::sleep(Duration::from_millis(500)).await;
-		let ret = self.try_board_amount(amount).await.expect("barkd board_amount failed");
-		tokio::time::sleep(Duration::from_millis(500)).await;
-		ret
+		self.try_board_amount(amount).await.expect("barkd board_amount failed")
 	}
 
 	/// Board the specified amount, surfacing the REST error if it fails.
 	pub async fn try_board_amount(&self, amount: Amount) -> anyhow::Result<PendingBoardInfo> {
 		info!("{}: Boarding {} via REST", self.name, amount);
 		let config = self.client_config();
-		boards_api::board_amount(&config, BoardRequest { amount_sat: amount.to_sat() }).await
-			.map_err(|e| anyhow::anyhow!("barkd board_amount failed: {}", rest_error(e)))
+		let board = boards_api::board_amount(&config, BoardRequest { amount_sat: amount.to_sat() }).await
+			.map_err(|e| anyhow::anyhow!("barkd board_amount failed: {}", rest_error(e)))?;
+		self.await_board_tx(board.funding_tx.txid).await;
+		Ok(board)
 	}
 
 	/// Return all pending boards (funding transactions not yet confirmed).
@@ -762,6 +778,59 @@ impl Barkd {
 		let config = self.client_config();
 		lightning_api::list_receive_statuses(&config).await
 			.expect("failed to list pending lightning receives via barkd")
+	}
+
+	/// Generate a claim public key for the claimer side of an HTLC.
+	pub async fn htlc_claim_pubkey(&self) -> PublicKey {
+		let config = self.client_config();
+		htlcs_api::claim_pubkey(&config).await
+			.expect("failed to get htlc claim pubkey via barkd")
+			.claim_pubkey
+	}
+
+	/// Create an HTLC as its payer.
+	pub async fn create_htlc(
+		&self,
+		amount: Amount,
+		claim_pubkey: PublicKey,
+		payment_hash: PaymentHash,
+		htlc_expiry: u32,
+	) -> Vec<HtlcVtxoInfo> {
+		info!("{}: Create HTLC of {} with payment hash {}", self.name, amount, payment_hash);
+		let config = self.client_config();
+		let req = HtlcCreateRequest {
+			amount_sat: amount.to_sat(),
+			claim_pubkey: claim_pubkey.to_string(),
+			payment_hash: payment_hash.to_string(),
+			htlc_expiry,
+		};
+		htlcs_api::create(&config, req).await.expect("failed to create htlc via barkd")
+	}
+
+	/// Claim an HTLC as its claimer, surfacing the REST error if it fails.
+	pub async fn try_claim_htlc(
+		&self,
+		encoded_htlc_vtxos: Vec<String>,
+		preimage: &str,
+	) -> anyhow::Result<Vec<VtxoInfo>> {
+		let config = self.client_config();
+		let req = HtlcClaimRequest { vtxos: encoded_htlc_vtxos, preimage: preimage.to_string() };
+		htlcs_api::claim(&config, req).await
+			.map_err(|e| anyhow::anyhow!("barkd htlc claim failed: {}", rest_error(e)))
+	}
+
+	/// The preimage of the payment hash, if the wallet knows it.
+	pub async fn htlc_preimage(&self, payment_hash: PaymentHash) -> Option<Preimage> {
+		let config = self.client_config();
+		htlcs_api::get_preimage(&config, &payment_hash.to_string()).await
+			.expect("failed to get htlc preimage via barkd")
+			.preimage
+	}
+
+	/// The HTLC VTXOs in the wallet that are not spent yet.
+	pub async fn htlc_vtxos(&self) -> Vec<HtlcVtxoInfo> {
+		let config = self.client_config();
+		htlcs_api::list_vtxos(&config).await.expect("failed to list htlc vtxos via barkd")
 	}
 
 	/// Send off-chain (arkoor) to an Ark address.

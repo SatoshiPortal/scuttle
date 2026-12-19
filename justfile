@@ -55,6 +55,19 @@ check-no-nwc:
 	cargo check -p bark-cli --no-default-features \
 		--features tls-native-roots,barkd-swagger-ui --tests
 
+# The released bark binaries are built with ring as their only rustls crypto
+# provider (see nix/package-bark.nix for the features). A dependency update can
+# enable aws-lc-rs next to it, and rustls then cannot choose between the two.
+# The integration tests do not notice, because a workspace build of barkd
+# differs from the release build in its features.
+check-rustls-provider:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	tree=$(cargo tree --locked -p bark-cli --no-default-features \
+		--features tls-webpki-roots,sqlite-bundled,barkd-swagger-ui,barkd-web-ui,barkd-nwc \
+		-e features -i rustls)
+	! grep 'rustls feature "aws-lc-rs"' <<< "$tree"
+
 # bark-ffi builds no binding layer by default, so the workspace build only
 # compiles its shared core. Each layer is checked here, with and without NWC.
 check-ffi:
@@ -72,7 +85,7 @@ check-lib-arithmetic:
 	cargo clippy -p ark-lib --tests
 
 check-fuzz:
-	cargo check --manifest-path fuzz/Cargo.toml
+	cargo check --manifest-path fuzz/Cargo.toml --all-targets
 
 check-release:
 	cargo check --release -p bark-cli -p bark-server -p bark-pos
@@ -98,7 +111,7 @@ check-use-bark-as-dependency:
 	cargo init barktest
 	cd barktest && cargo add bark-wallet && cargo update && cargo build
 
-checks: prechecks check-lib-arithmetic check-wasm-tests check-wasm-nwc check-no-nwc check-ffi check
+checks: prechecks check-lib-arithmetic check-wasm-tests check-wasm-nwc check-no-nwc check-ffi check-rustls-provider check
 
 check-commits:
 	bash contrib/check-commits.sh
@@ -192,12 +205,12 @@ test-unit-codecov TEST="":
 test-integration TEST="": ensure-build-bins docker-pull
 	# `upgrade` is excluded like `tor`: it needs a release fetched up front.
 	cargo nextest run --no-fail-fast --profile {{NEXTEST_PROFILE}} --package ark-testing \
-		-E 'not binary(tor) and not binary(server-migrations) and not binary(upgrade)' {{TEST}}
+		-E 'not binary(tor) and not binary(server-migrations) and not binary(upgrade) and not binary(signet)' {{TEST}}
 alias int := test-integration
 
 # Run the server upgrade/migration tests. Requires OLD_CAPTAIND_EXEC to
 # point at a previous captaind release binary, e.g.:
-#   OLD_CAPTAIND_EXEC=/opt/second/captaind-0.7.0 just int-server-migrations
+#   OLD_CAPTAIND_EXEC=/opt/second/captaind-0.9.2 just int-server-migrations
 test-integration-server-migrations TEST="": ensure-build-bins docker-pull
 	cargo nextest run --no-fail-fast --profile {{NEXTEST_PROFILE}} --package ark-testing \
 		--test server-migrations {{TEST}}
@@ -207,7 +220,7 @@ alias int-server-migrations := test-integration-server-migrations
 # migration doesn't strand an in-flight payment. See
 # contrib/agents/skills/upgrade-tests.md.
 #
-#   OLD_BARK_EXEC=$(python3 contrib/fetch-bark-release.py --version 0.9.0) \
+#   OLD_BARK_EXEC=$(python3 contrib/fetch-bark-release.py --version 0.9.2) \
 #     just int-upgrade
 #
 # USE_FILESTORE=1 runs the same upgrades on the filestore backend. TEST is a
@@ -254,6 +267,11 @@ test-integration-tor: ensure-build-bins docker-pull
 	cargo nextest run --no-fail-fast --profile {{NEXTEST_PROFILE}} --package ark-testing \
 		--test tor
 alias int-tor := test-integration-tor
+
+test-integration-signet TEST="": ensure-build-bins
+	cargo nextest run --no-fail-fast --profile {{NEXTEST_PROFILE}} --package ark-testing \
+		--test signet {{TEST}}
+alias int-signet := test-integration-signet
 
 # run integration tests for core and server test files only
 test-integration-core: ensure-build-bins docker-pull
@@ -320,7 +338,7 @@ test-integration-codecov TEST="": docker-pull
 	#!/usr/bin/env bash
 	set -euo pipefail
 	source <(cargo llvm-cov show-env --export-prefix)
-	cargo nextest run --profile {{NEXTEST_PROFILE}} --package ark-testing {{TEST}}
+	cargo nextest run --profile {{NEXTEST_PROFILE}} --package ark-testing -E 'not binary(signet)' {{TEST}}
 alias int-cov := test-integration-codecov
 
 test-integration-esplora TEST="": ensure-build-bins docker-pull
@@ -332,7 +350,7 @@ test-integration-esplora-codecov TEST="": docker-pull
 	set -euo pipefail
 	source <(cargo llvm-cov show-env --export-prefix)
 	CHAIN_SOURCE=esplora cargo nextest run --profile {{NEXTEST_PROFILE}} \
-		--package ark-testing {{TEST}}
+		--package ark-testing -E 'not binary(signet)' {{TEST}}
 
 test-integration-mempool TEST="": ensure-build-bins docker-pull
 	CHAIN_SOURCE=mempool just int "{{TEST}}"
@@ -343,7 +361,7 @@ test-integration-mempool-codecov TEST="": docker-pull
 	set -euo pipefail
 	source <(cargo llvm-cov show-env --export-prefix)
 	CHAIN_SOURCE=mempool cargo nextest run --profile {{NEXTEST_PROFILE}} \
-		--package ark-testing {{TEST}}
+		--package ark-testing -E 'not binary(signet)' {{TEST}}
 
 test-integration-all-codecov: docker-pull
 	just test-integration-codecov
@@ -358,6 +376,21 @@ test: test-unit test-integration test-integration-esplora test-integration-mempo
 test-wasm TEST="": ensure-build-bins docker-pull
 	CHAIN_SOURCE=esplora cargo run -p wasm-testing --bin wasm-test-suite --features=bin -- "{{TEST}}"
 alias wasm := test-wasm
+
+test-wasm-signet:
+	ARK_CONTROL_URL="" ARK_ESPLORA_URL="" ARK_SERVER_URL="" \
+		wasm-pack test --headless --firefox bark --package wasm-testing \
+		--no-default-features --features=wasm --test signet
+alias wasm-signet := test-wasm-signet
+
+# Compiles what test-wasm runs, without running it. wasm-testing reads the
+# URLs at compile time, so they have to be set.
+build-wasm-tests:
+	cargo build -p wasm-testing --bin wasm-test-suite --features=bin
+	ARK_CONTROL_URL="" ARK_ESPLORA_URL="" ARK_SERVER_URL="" \
+		cargo test --no-run -p wasm-testing --lib \
+		--no-default-features --features wasm \
+		--target wasm32-unknown-unknown
 
 test-wasm-unit:
 	wasm-pack test --headless --firefox bark-runtime --lib
@@ -584,8 +617,12 @@ release-new-version NEW_VERSION: (bump-workspace-versions NEW_VERSION) generate-
 
 # `build-msrv-lib` is invoked separately from the Dockerfile because it needs
 # the .#msrv-lib nix shell rather than .#default.
+#
+# check-use-bark-as-dependency must stay last: it adds a crate to the
+# workspace and runs `cargo update`, so anything building after it would use
+# freshly resolved dependencies instead of our Cargo.lock.
 [doc("pre-run every CI recipe so the CI base image ships with a warm build cache")]
-ci-warmup: check build check-fuzz check-release check-bark-as-libs check-ffi test-ffi test-doc test-bark-wasm-indexed-db build-bark-wasm build-lib-wasm-release check-lib-arithmetic check-use-bark-as-dependency build-unit-tests-ci build-ci
+ci-warmup: check build check-fuzz check-release check-bark-as-libs check-ffi test-ffi test-doc test-bark-wasm-indexed-db test-wasm-unit build-bark-wasm build-wasm-tests check-lib-arithmetic build-unit-tests-ci build-integration-tests-ci build-ci check-use-bark-as-dependency
 
 [doc("build the dev shells and all flake packages and push them to the bark cachix cache")]
 cachix-push: cachix-push-shells cachix-push-packages

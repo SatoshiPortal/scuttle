@@ -15,7 +15,7 @@ use ark::VtxoId;
 use ark::ProtocolEncoding;
 
 use bark::{ImportVtxoError, LightningSendOptions};
-use bark::payment_request::PaymentInitOutput;
+use bark::payment_request::{PaymentInitOutput, PaymentMethod};
 use bark::round::RoundStatus;
 use bark::vtxo::VtxoFilter;
 use bark_json::web::PendingRoundInfo;
@@ -149,10 +149,8 @@ pub struct WalletApiDoc;
 		(status = 200, description = "Returns whether the wallet is connected to an Ark server", body = bark_json::web::ConnectedResponse),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
-	description = "Checks whether the wallet has an active connection to the Ark server. \
-		Returns `true` if the wallet can reach the server and retrieve its configuration, \
-		`false` otherwise. The background daemon checks the server connection every second, \
-		so this reflects the most recent known state.",
+	description = "Checks whether the wallet has connected to the Ark server and retrieved \
+		its configuration. Returns `true` if it has, `false` otherwise.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -532,8 +530,10 @@ pub async fn bip321_uri(
 		available for immediate use, sats pending in an Ark round, sats locked in outgoing \
 		or incoming Lightning payments, sats awaiting board confirmation, and sats in a \
 		pending exit. The balance is computed from local state, which the background daemon \
-		keeps reasonably fresh (Lightning syncs every second, mailbox and boards every \
-		30 seconds). For the most up-to-date figures, call `sync` before this endpoint.",
+		keeps reasonably fresh (it processes mailbox messages as they arrive, and it runs its \
+		sync pass on each new block, and waits at most one sync interval between passes, set \
+		by the `daemon.sync_interval_secs` config setting). For the most up-to-date figures, \
+		call `sync` before this endpoint.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -701,10 +701,10 @@ pub async fn history(
 		(status = 200, description = "Returns the wallet pending rounds", body = Vec<bark_json::web::PendingRoundInfo>),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
-	description = "Returns all active round participations and their current status. A round \
-		participation is created when you call one of the `refresh` endpoints and persists \
-		until the round's funding transaction is confirmed on-chain (2 confirmations on \
-		mainnet, 1 on testnet). The list can contain multiple entries—for example, a \
+	description = "Returns all active round participations and their current status. The wallet \
+		creates a round participation when you call one of the `refresh` endpoints and when it \
+		refreshes VTXOs automatically. A participation persists until the round's funding \
+		transaction confirms on-chain. The list can contain multiple entries—for example, a \
 		previous round awaiting on-chain confirmation alongside a newly submitted round \
 		waiting for the next server round to start. Confirmed and failed rounds are \
 		removed automatically by the background daemon.",
@@ -737,7 +737,9 @@ pub async fn pending_rounds(
 	summary = "Send a payment",
 	request_body = bark_json::web::SendRequest,
 	responses(
-		(status = 200, description = "Payment sent successfully", body = bark_json::web::SendResponse),
+		(status = 200, description = "Returns a success message. For Ark and Lightning \
+			payments, also returns the ID of the movement that records the payment. For \
+			Lightning payments, also returns the payment hash", body = bark_json::web::SendResponse),
 		(status = 400, description = "The destination is not a valid payment string, has no \
 			valid payment method, or the request lacks a required amount", body = error::BadRequestError),
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
@@ -803,16 +805,20 @@ pub async fn send(
 		.retry_for(body.retry_for_secs.map(Duration::from_secs));
 	let output = wallet.send_payment_with(method, amount, body.comment, opts).await?;
 
-	let (message, payment_hash) = match output {
+	let (message, payment_hash, movement_id) = match output {
 		PaymentInitOutput::Lightning(invoice) => {
-			("Payment sent successfully".to_string(), Some(invoice.payment_hash()))
+			let payment_hash = invoice.payment_hash();
+			let movement_id = super::lightning::send_movement_id(&wallet, payment_hash).await;
+			("Payment sent successfully".to_string(), Some(payment_hash), movement_id)
 		},
-		PaymentInitOutput::Ark(_) => ("Payment sent successfully".to_string(), None),
+		PaymentInitOutput::Ark(movement_id) => {
+			("Payment sent successfully".to_string(), None, Some(movement_id))
+		},
 		PaymentInitOutput::Onchain(txid) => {
-			(format!("Payment sent successfully in transaction {}", txid), None)
+			(format!("Payment sent successfully in transaction {}", txid), None, None)
 		},
 	};
-	Ok(axum::Json(bark_json::web::SendResponse { message, payment_hash }))
+	Ok(axum::Json(bark_json::web::SendResponse { message, payment_hash, movement_id }))
 }
 
 #[utoipa::path(
@@ -833,7 +839,9 @@ pub async fn send(
 		A BIP 321 URI can offer several methods, grouped by type rather than in URI order; \
 		the other formats offer one. Each option lists the problems that make it unusable, \
 		each with a `code` such as `network_mismatch`, and tells whether `send` needs an \
-		`amount_sat` or accepts a comment for it. Pass an option's `kind` as `method` to \
+		`amount_sat` or accepts a comment for it. An option for a lightning invoice also \
+		carries the invoice's `payment_hash` and `expires_at`; the expiry isn't checked, so \
+		it can be in the past. Pass an option's `kind` as `method` to \
 		`send` to pay with that kind of option; when the destination offers several usable \
 		options of the same kind, `send` pays the first one. An option without a `kind` \
 		can't be paid with `send`. The option marked `is_default` is the one `send` picks \
@@ -854,13 +862,21 @@ pub async fn parse_destination(
 
 	let default = request.default_option();
 	let options = request.options.iter()
-		.map(|o| bark_json::web::PaymentOption {
-			method: o.method.clone().into(),
-			kind: bark_json::web::PaymentMethodKind::of(&o.method),
-			is_default: default.is_some_and(|d| std::ptr::eq(d, o)),
-			requires_amount: request.amount.is_none() && o.method.requires_amount(),
-			supports_comment: o.method.supports_comment(),
-			errors: o.errors.iter().map(From::from).collect(),
+		.map(|o| {
+			let invoice = match &o.method {
+				PaymentMethod::Invoice(invoice) => Some(invoice),
+				_ => None,
+			};
+			bark_json::web::PaymentOption {
+				method: o.method.clone().into(),
+				kind: bark_json::web::PaymentMethodKind::of(&o.method),
+				is_default: default.is_some_and(|d| std::ptr::eq(d, o)),
+				requires_amount: request.amount.is_none() && o.method.requires_amount(),
+				supports_comment: o.method.supports_comment(),
+				payment_hash: invoice.map(|i| i.payment_hash()),
+				expires_at: invoice.map(|i| i.expires_at()),
+				errors: o.errors.iter().map(From::from).collect(),
+			}
 		})
 		.collect::<Vec<_>>();
 
@@ -888,9 +904,10 @@ pub async fn parse_destination(
 		with every VTXO that is due for a refresh: close to its expiry, too deep for the \
 		server to accept as an out-of-round input, or uneconomical to exit, as far as one \
 		round participation holds them next to the specified ones. The input VTXOs \
-		are locked immediately and will be forfeited once the round completes, yielding new \
-		VTXOs with a fresh expiry. The background daemon automatically participates in the \
-		round and progresses it to completion. Use the `rounds` endpoint to track progress.",
+		are only locked once a round attempt starts and will be forfeited once the round \
+		completes, yielding new VTXOs with a fresh expiry. The background daemon \
+		automatically participates in the round and progresses it to completion. Use the \
+		`rounds` endpoint to track progress.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -991,11 +1008,10 @@ pub async fn refresh_delegated(
 	description = "Registers the spendable VTXOs for refresh in the next Ark round, as \
 		many as one round participation holds, soonest expiry first: the server limits its \
 		number of inputs and the amount of its output, and the rest stays scheduled for a \
-		delegated refresh. The \
-		input VTXOs are locked immediately and will be forfeited once the round completes, \
-		yielding new VTXOs with a fresh expiry. The background daemon automatically \
-		participates in the round and progresses it to completion. Use the `rounds` \
-		endpoint to track progress.",
+		delegated refresh. The input VTXOs are only locked once a round attempt starts and \
+		will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. \
+		The background daemon automatically participates in the round and progresses it to \
+		completion. Use the `rounds` endpoint to track progress.",
 	tag = "wallet"
 )]
 #[debug_handler]
@@ -1092,8 +1108,11 @@ pub async fn refresh_counterparty(
 	),
 	description = "Cooperatively moves the specified VTXOs off the Ark protocol to an \
 		on-chain address. Each VTXO is offboarded in full—partial amounts are not \
-		supported. The on-chain transaction fee is deducted from the total, and the \
-		remaining amount is sent to the destination. If no address is specified, the \
+		supported. The offboard fee is deducted from the total, and the remaining \
+		amount is sent to the destination. This fee is set by the Ark server: it covers \
+		the on-chain transaction and can include a base fee and a fee that depends on \
+		the amount and on the remaining lifetime of the VTXOs. Use \
+		`POST /fees/offboard` to estimate it. If no address is specified, the \
 		wallet generates a new on-chain address. To send a specific amount on-chain, \
 		use `send-onchain` instead.",
 	tag = "wallet"
@@ -1147,8 +1166,11 @@ pub async fn offboard_vtxos(
 	),
 	description = "Cooperatively moves all spendable VTXOs off the Ark protocol to an \
 		on-chain address. Each VTXO is offboarded in full—partial amounts are not \
-		supported. The on-chain transaction fee is deducted from the total, and the \
-		remaining amount is sent to the destination. If no address is specified, the \
+		supported. The offboard fee is deducted from the total, and the remaining \
+		amount is sent to the destination. This fee is set by the Ark server: it covers \
+		the on-chain transaction and can include a base fee and a fee that depends on \
+		the amount and on the remaining lifetime of the VTXOs. Use \
+		`GET /fees/offboard-all` to estimate it. If no address is specified, the \
 		wallet generates a new on-chain address. To send a specific amount on-chain, \
 		use `send-onchain` instead.",
 	tag = "wallet"
@@ -1190,8 +1212,11 @@ pub async fn offboard_all(
 		(status = 500, description = "Internal server error", body = error::InternalServerError)
 	),
 	description = "Sends the specified amount to an on-chain address using the wallet's \
-		off-chain Ark balance. The on-chain transaction fee is paid on top of the \
-		specified amount. Internally creates an out-of-round transaction to consolidate \
+		off-chain Ark balance. The offboard fee is paid on top of the specified \
+		amount. This fee is set by the Ark server: it covers the on-chain transaction \
+		and can include a base fee and a fee that depends on the amount and on the \
+		remaining lifetime of the VTXOs. Use `GET /fees/send-onchain` to \
+		estimate it. Internally creates an out-of-round transaction to consolidate \
 		VTXOs into the exact amount needed, then cooperatively sends the on-chain \
 		payment via the Ark server. To offboard entire VTXOs without specifying an \
 		amount, use `offboard/vtxos` or `offboard/all` instead.",
@@ -1230,8 +1255,9 @@ pub async fn send_onchain(
 		on-chain fee rates, processes incoming arkoor payments, resolves outgoing and \
 		incoming Lightning payments, and progresses pending rounds and boards toward \
 		confirmation. The background daemon already runs these operations automatically \
-		(e.g., Lightning every second, mailbox and boards every 30 seconds), but calling \
-		`sync` forces all of them to run immediately.",
+		(on each new block, with at most one sync interval between passes, set by the \
+		`daemon.sync_interval_secs` config setting), but calling `sync` forces all of them \
+		to run immediately.",
 	tag = "wallet"
 )]
 #[debug_handler]

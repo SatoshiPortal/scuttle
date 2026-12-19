@@ -450,6 +450,23 @@ impl BarkPersister for SqliteClient {
 		query::get_paid_invoice(&conn, payment_hash)
 	}
 
+	async fn store_htlc_preimage(
+		&self,
+		payment_hash: PaymentHash,
+		preimage: Preimage,
+	) -> anyhow::Result<()> {
+		let conn = self.connect()?;
+		query::store_htlc_preimage(&conn, payment_hash, preimage)
+	}
+
+	async fn get_htlc_preimage(
+		&self,
+		payment_hash: PaymentHash,
+	) -> anyhow::Result<Option<Preimage>> {
+		let conn = self.connect()?;
+		query::get_htlc_preimage(&conn, payment_hash)
+	}
+
 	async fn record_settled_lightning_receive(
 		&self,
 		payment_hash: PaymentHash,
@@ -496,6 +513,11 @@ impl BarkPersister for SqliteClient {
 	) -> anyhow::Result<Vec<StoredExit>> {
 		let conn = self.connect()?;
 		query::get_exit_vtxo_entries_with_states(&conn, states)
+	}
+
+	async fn get_exited_vtxos_without_live_exit(&self) -> anyhow::Result<Vec<WalletVtxo>> {
+		let conn = self.connect()?;
+		query::get_exited_vtxos_without_live_exit(&conn)
 	}
 
 	async fn get_exit_vtxo_entry(&self, id: &VtxoId) -> anyhow::Result<Option<StoredExit>> {

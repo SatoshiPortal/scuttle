@@ -12,8 +12,10 @@ use utoipa::ToSchema;
 
 use ark::VtxoId;
 use ark::lightning::{PaymentHash, Preimage};
+use ark::tree::Tree;
 use bitcoin_ext::{AmountExt, BlockDelta};
 
+use bark::lightning_invoice::Bolt11Invoice;
 use bark::actions::lightning::pay::{LightningSendState, Progress as SendProgress};
 use bark::movement::MovementId;
 use bark::actions::lightning::receive::{
@@ -188,7 +190,7 @@ impl<'de> serde::Deserialize<'de> for ArkInfo {
 			max_offboard_inputs: v.max_offboard_inputs,
 			// Older daemons don't report it; their server allowed a whole round.
 			max_round_participation_outputs: match v.max_round_participation_outputs {
-				0 => 4_usize.saturating_pow(v.nb_round_nonces as u32),
+				0 => Tree::max_leaves_for_depth(v.nb_round_nonces),
 				n => n,
 			},
 			max_round_participation_inputs: v.max_round_participation_inputs,
@@ -437,9 +439,9 @@ impl From<bark::BalanceSummary> for BalanceSummary {
 pub struct ExitProgressResponse {
 	/// Status of each pending exit transaction
 	pub exits: Vec<ExitProgressStatus>,
-	/// Whether all transactions have been confirmed
+	/// Whether no exit is still in the `start`, `processing`, or `awaiting-delta` state
 	pub done: bool,
-	/// Block height at which all exit outputs will be spendable
+	/// Highest claimable height among the exits in the `awaiting-delta`, `claimable`, or `claim-in-progress` state
 	pub claimable_height: Option<u32>,
 	/// Top-level error that prevented progress from running cleanly this round. Per-exit
 	/// problems live on each `ExitProgressStatus`; this slot is for failures that can't
@@ -613,6 +615,31 @@ pub struct RoundStateInfo {
 pub struct InvoiceInfo {
 	/// The invoice string
 	pub invoice: String,
+	// The next two fields are always set. They are optional only so that
+	// output from older Bark versions still parses.
+	/// The payment hash of the invoice
+	///
+	/// Use it to look up the Lightning receive.
+	#[serde(default)]
+	#[cfg_attr(feature = "utoipa", schema(value_type = String, required = true))]
+	pub payment_hash: Option<PaymentHash>,
+	/// The time after which the invoice can no longer be paid
+	#[serde(default, with = "serde_utils::local_time::opt")]
+	#[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime, required = true))]
+	pub expires_at: Option<jiff::Timestamp>,
+}
+
+impl<'a> From<&'a Bolt11Invoice> for InvoiceInfo {
+	fn from(invoice: &'a Bolt11Invoice) -> Self {
+		let expires_at = invoice.expires_at()
+			.and_then(|d| jiff::SignedDuration::try_from(d).ok())
+			.and_then(|d| jiff::Timestamp::from_duration(d).ok());
+		InvoiceInfo {
+			invoice: invoice.to_string(),
+			payment_hash: Some(PaymentHash::from(invoice)),
+			expires_at,
+		}
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

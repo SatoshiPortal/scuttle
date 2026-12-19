@@ -1,6 +1,6 @@
 [package]
 name = "bark-server-rpc"
-version = "0.9.1"
+version = "0.9.3"
 license = "MIT"
 authors = [ "Team Second <hello@second.tech>" ]
 repository = "https://gitlab.com/ark-bitcoin/bark"
@@ -17,8 +17,12 @@ server = []
 intman = []
 
 # TLS implementations
-tls-native-roots = ["tonic/tls-native-roots"]
-tls-webpki-roots = ["tonic/tls-webpki-roots"]
+#
+# Both come with `tonic/tls-ring`, which makes tonic use ring when the process
+# has no rustls crypto provider installed. Without it tonic leaves the choice
+# to rustls, which panics when a build enables more than one provider.
+tls-native-roots = ["tonic/tls-native-roots", "tonic/tls-ring"]
+tls-webpki-roots = ["tonic/tls-webpki-roots", "tonic/tls-ring"]
 
 # Native target features
 tonic-native = ["tonic/transport"]
@@ -29,8 +33,8 @@ tonic-web = ["dep:tonic-web-wasm-client", "dep:bark-runtime", "getrandom/js", "a
 
 [dependencies]
 # OWN
-ark-lib = { version = "0.9.1", path = "../lib" }
-bark-runtime = { version = "0.9.1", path = "../bark-runtime", optional = true }
+ark-lib = { version = "0.9.3", path = "../lib" }
+bark-runtime = { version = "0.9.3", path = "../bark-runtime", optional = true }
 bitcoin.workspace = true
 
 # EXPORTED

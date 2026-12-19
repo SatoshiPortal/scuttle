@@ -11,7 +11,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "0.9.1"
+    "version": "0.9.3"
   },
   "paths": {
     "/api/v1/bitcoin/tip": {
@@ -166,7 +166,7 @@
           "exits"
         ],
         "summary": "Cancel an exit",
-        "description": "Aborts an in-progress emergency exit while it is still safe to do so—before its final transaction has been broadcast. Exit transactions are ordered topologically and only the final one moves the VTXO on-chain, so an exit can still be canceled even after its shared ancestor transactions are in the mempool or a block. Canceling leaves the VTXO spendable, so a fresh exit can be started for it later. Before canceling, the endpoint verifies directly against the chain that the final transaction hasn't been broadcast; nothing is rebroadcast in the process. Canceling an already-canceled exit succeeds as a no-op, so retries are safe. Note the daemon auto-progresses exits at the interval set by the `daemon_sync_interval_secs` config setting, so cancel promptly once an exit reaches a state you no longer wish to pursue.",
+        "description": "Aborts an in-progress emergency exit while it is still safe to do so—before its final transaction has been broadcast. Exit transactions are ordered topologically and only the final one moves the VTXO on-chain, so an exit can still be canceled even after its shared ancestor transactions are in the mempool or a block. Canceling leaves the VTXO spendable, so a fresh exit can be started for it later. Before canceling, the endpoint verifies directly against the chain that the final transaction hasn't been broadcast; nothing is rebroadcast in the process. Canceling an already-canceled exit succeeds as a no-op, so retries are safe. Note the daemon auto-progresses exits at the interval set by the `daemon.sync_interval_secs` config setting, so cancel promptly once an exit reaches a state you no longer wish to pursue.",
         "operationId": "exit_cancel",
         "parameters": [
           {
@@ -527,7 +527,7 @@
           "exits"
         ],
         "summary": "List remaining exit transactions",
-        "description": "Lists every exit transaction of the given VTXOs not yet confirmed on-chain: per VTXO, the transaction ids it needs confirmed in broadcast order, plus each transaction exactly once with parents before children. Read-only: nothing is signed and the wallet is never touched, so this works whether or not an exit has been started. Transaction statuses reflect the last exit sync; the daemon refreshes them at the cadence of `SLOW_INTERVAL`, and `POST /exits/progress` forces a refresh. Use `POST /exits/presign` to sign CPFP children for the listed transactions.",
+        "description": "Lists every exit transaction of the given VTXOs not yet confirmed on-chain: per VTXO, the transaction ids it needs confirmed in broadcast order, plus each transaction exactly once with parents before children. Read-only: nothing is signed and the wallet is never touched, so this works whether or not an exit has been started. Transaction statuses reflect the last exit sync; the daemon refreshes them at the interval set by the `daemon.sync_interval_secs` config setting, and `POST /exits/progress` forces a refresh. Use `POST /exits/presign` to sign CPFP children for the listed transactions.",
         "operationId": "remaining_exit_transactions",
         "parameters": [
           {
@@ -583,7 +583,7 @@
           "exits"
         ],
         "summary": "Start exit for all VTXOs",
-        "description": "Registers all wallet VTXOs for emergency exit. The daemon automatically progresses registered exits in the background at the interval set by the `daemon_sync_interval_secs` config setting, creating and broadcasting the required transactions in sequence. Once all exit transactions are confirmed and the timelock has elapsed, call `claim` to sweep the resulting outputs to an on-chain address.",
+        "description": "Registers all wallet VTXOs for emergency exit. The daemon automatically progresses registered exits in the background at the interval set by the `daemon.sync_interval_secs` config setting, creating and broadcasting the required transactions in sequence. Once all exit transactions are confirmed and the timelock has elapsed, call `claim` to sweep the resulting outputs to an on-chain address.",
         "operationId": "exit_start_all",
         "responses": {
           "200": {
@@ -618,7 +618,7 @@
           "exits"
         ],
         "summary": "Start exit for specific VTXOs",
-        "description": "Registers the specified VTXOs for emergency exit. The daemon automatically progresses registered exits in the background at the interval set by the `daemon_sync_interval_secs` config setting, creating and broadcasting the required transactions in sequence. Once all exit transactions are confirmed and the timelock has elapsed, call `claim` to sweep the resulting outputs to an on-chain address.",
+        "description": "Registers the specified VTXOs for emergency exit. The daemon automatically progresses registered exits in the background at the interval set by the `daemon.sync_interval_secs` config setting, creating and broadcasting the required transactions in sequence. Once all exit transactions are confirmed and the timelock has elapsed, call `claim` to sweep the resulting outputs to an on-chain address.",
         "operationId": "exit_start_vtxos",
         "requestBody": {
           "content": {
@@ -1534,6 +1534,251 @@
         }
       }
     },
+    "/api/v1/htlcs/claim": {
+      "post": {
+        "tags": [
+          "htlcs"
+        ],
+        "summary": "Claim an HTLC",
+        "description": "Claims an HTLC as its claimer by revealing the preimage to the Ark server, which co-signs the claim into spendable VTXOs of this wallet. Takes every HTLC VTXO of the HTLC, as the payer got them from the create endpoint. The claim shows up in the history as a `bark.htlc` movement of kind `receive`. Once the request reached the Ark server, the wallet does not give up on the HTLC. If this call fails, the movement stays pending and the background daemon tries the claim again; the same request can also be sent again. The claim only fails when the payer took the refund first. If the Ark server does not co-sign in time, the wallet starts an emergency exit of the HTLC VTXOs.",
+        "operationId": "claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HtlcClaimRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Returns the claimed VTXOs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VtxoInfo"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No VTXOs provided, invalid VTXO hex, a VTXO that is not an HTLC VTXO, or a preimage that does not match the payment hash",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/htlcs/claim-pubkey": {
+      "post": {
+        "tags": [
+          "htlcs"
+        ],
+        "summary": "Generate a claim public key",
+        "description": "Generates a new public key of this wallet for the claimer side of an HTLC. The claimer gives it to the payer, who passes it to the create endpoint. Each call returns a new key.",
+        "operationId": "claim_pubkey",
+        "responses": {
+          "200": {
+            "description": "Returns the claim public key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HtlcClaimPubkeyResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/htlcs/create": {
+      "post": {
+        "tags": [
+          "htlcs"
+        ],
+        "summary": "Create an HTLC",
+        "description": "Creates an HTLC between two Ark users, with this wallet as the payer. The claimer can claim the amount with the preimage of the payment hash. The response holds the HTLC VTXOs: hand the `encoded` value of every one of them to the claimer. There is one HTLC VTXO for each VTXO that funds the HTLC. The HTLC shows up in the history as a `bark.htlc` movement of kind `send` that is pending until the HTLC is settled. The background daemon settles it: when the claimer claimed the HTLC, the movement succeeds and the preimage endpoint returns the preimage. After `htlc_expiry` the daemon takes the refund and the movement fails without a change in balance.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HtlcCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Returns the HTLC VTXOs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HtlcVtxoInfo"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The claim public key or the payment hash is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/htlcs/preimages/{payment_hash}": {
+      "get": {
+        "tags": [
+          "htlcs"
+        ],
+        "summary": "Get the preimage of an HTLC",
+        "description": "Returns the preimage of a payment hash, if the wallet knows it. The payer of an HTLC gets the preimage from the Ark server once the claimer claimed the HTLC and the background daemon noticed the claim, so for the payer `preimage` is present once the `send` movement of the HTLC is successful. This is a read from the wallet's database, so it does not trigger a sync.",
+        "operationId": "get_preimage",
+        "parameters": [
+          {
+            "name": "payment_hash",
+            "in": "path",
+            "description": "The payment hash of the HTLC",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Returns the preimage if the wallet knows it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HtlcPreimageResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/htlcs/vtxos": {
+      "get": {
+        "tags": [
+          "htlcs"
+        ],
+        "summary": "List HTLC VTXOs",
+        "description": "Returns the HTLC VTXOs in the wallet that are not spent yet: the ones of HTLCs that this wallet created and that are not settled, and the ones of HTLCs that this wallet is still claiming.",
+        "operationId": "list_vtxos",
+        "responses": {
+          "200": {
+            "description": "Returns the HTLC VTXOs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HtlcVtxoInfo"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/lightning/pay": {
       "post": {
         "tags": [
@@ -1554,7 +1799,7 @@
         },
         "responses": {
           "200": {
-            "description": "Returns a success message and the payment hash",
+            "description": "Returns a success message, the payment hash, and the ID of the movement that records the payment",
             "content": {
               "application/json": {
                 "schema": {
@@ -1595,7 +1840,7 @@
           "lightning"
         ],
         "summary": "List all pending receive statuses",
-        "description": "Returns the statuses of all pending Lightning receives, ordered from oldest to newest. A receive is pending until its `finished_at` timestamp is set, indicating it has settled or been canceled.",
+        "description": "Returns the statuses of all pending Lightning receives, ordered from oldest to newest. A receive is pending until it settles, fails, is canceled, or its invoice expires unpaid.",
         "operationId": "list_receive_statuses",
         "responses": {
           "200": {
@@ -1647,7 +1892,7 @@
         },
         "responses": {
           "200": {
-            "description": "Returns the created invoice",
+            "description": "Returns the created invoice, its payment hash and expiry time",
             "content": {
               "application/json": {
                 "schema": {
@@ -1692,7 +1937,7 @@
         },
         "responses": {
           "200": {
-            "description": "Returns the created invoice",
+            "description": "Returns the created invoice, its payment hash and expiry time",
             "content": {
               "application/json": {
                 "schema": {
@@ -1797,7 +2042,7 @@
           "lightning"
         ],
         "summary": "Cancel a pending receive",
-        "description": "Cancels a pending Lightning receive identified by its payment hash or invoice string. The server will refuse cancellation if HTLC-recv VTXOs have already been granted. Bark also prevents cancellation when the preimage has been revealed.",
+        "description": "Cancels a pending Lightning receive identified by its payment hash or invoice string. Bark refuses the cancellation when HTLC-recv VTXOs have already been granted or when the preimage has been revealed. The cancellation is local: the Ark server does not cancel a hold invoice on request, so the invoice expires on its own.",
         "operationId": "cancel_receive",
         "parameters": [
           {
@@ -2951,7 +3196,7 @@
           "wallet"
         ],
         "summary": "Get wallet balance",
-        "description": "Returns the wallet balance broken down by category: spendable sats available for immediate use, sats pending in an Ark round, sats locked in outgoing or incoming Lightning payments, sats awaiting board confirmation, and sats in a pending exit. The balance is computed from local state, which the background daemon keeps reasonably fresh (Lightning syncs every second, mailbox and boards every 30 seconds). For the most up-to-date figures, call `sync` before this endpoint.",
+        "description": "Returns the wallet balance broken down by category: spendable sats available for immediate use, sats pending in an Ark round, sats locked in outgoing or incoming Lightning payments, sats awaiting board confirmation, and sats in a pending exit. The balance is computed from local state, which the background daemon keeps reasonably fresh (it processes mailbox messages as they arrive, and it runs its sync pass on each new block, and waits at most one sync interval between passes, set by the `daemon.sync_interval_secs` config setting). For the most up-to-date figures, call `sync` before this endpoint.",
         "operationId": "balance",
         "responses": {
           "200": {
@@ -3052,7 +3297,7 @@
           "wallet"
         ],
         "summary": "Check server connection",
-        "description": "Checks whether the wallet has an active connection to the Ark server. Returns `true` if the wallet can reach the server and retrieve its configuration, `false` otherwise. The background daemon checks the server connection every second, so this reflects the most recent known state.",
+        "description": "Checks whether the wallet has connected to the Ark server and retrieved its configuration. Returns `true` if it has, `false` otherwise.",
         "operationId": "connected",
         "responses": {
           "200": {
@@ -3413,7 +3658,7 @@
           "wallet"
         ],
         "summary": "Offboard all VTXOs",
-        "description": "Cooperatively moves all spendable VTXOs off the Ark protocol to an on-chain address. Each VTXO is offboarded in full—partial amounts are not supported. The on-chain transaction fee is deducted from the total, and the remaining amount is sent to the destination. If no address is specified, the wallet generates a new on-chain address. To send a specific amount on-chain, use `send-onchain` instead.",
+        "description": "Cooperatively moves all spendable VTXOs off the Ark protocol to an on-chain address. Each VTXO is offboarded in full—partial amounts are not supported. The offboard fee is deducted from the total, and the remaining amount is sent to the destination. This fee is set by the Ark server: it covers the on-chain transaction and can include a base fee and a fee that depends on the amount and on the remaining lifetime of the VTXOs. Use `GET /fees/offboard-all` to estimate it. If no address is specified, the wallet generates a new on-chain address. To send a specific amount on-chain, use `send-onchain` instead.",
         "operationId": "offboard_all",
         "requestBody": {
           "content": {
@@ -3458,7 +3703,7 @@
           "wallet"
         ],
         "summary": "Offboard specific VTXOs",
-        "description": "Cooperatively moves the specified VTXOs off the Ark protocol to an on-chain address. Each VTXO is offboarded in full—partial amounts are not supported. The on-chain transaction fee is deducted from the total, and the remaining amount is sent to the destination. If no address is specified, the wallet generates a new on-chain address. To send a specific amount on-chain, use `send-onchain` instead.",
+        "description": "Cooperatively moves the specified VTXOs off the Ark protocol to an on-chain address. Each VTXO is offboarded in full—partial amounts are not supported. The offboard fee is deducted from the total, and the remaining amount is sent to the destination. This fee is set by the Ark server: it covers the on-chain transaction and can include a base fee and a fee that depends on the amount and on the remaining lifetime of the VTXOs. Use `POST /fees/offboard` to estimate it. If no address is specified, the wallet generates a new on-chain address. To send a specific amount on-chain, use `send-onchain` instead.",
         "operationId": "offboard_vtxos",
         "requestBody": {
           "content": {
@@ -3516,7 +3761,7 @@
           "wallet"
         ],
         "summary": "Parse a payment destination",
-        "description": "Parses a destination the same way the `send` endpoint does, without paying it, and lists every payment method it offers. Accepts an Ark address, BOLT11 invoice, BOLT12 offer, Lightning address, LNURL, bitcoin address, or BIP 321 URI. A BIP 321 URI can offer several methods, grouped by type rather than in URI order; the other formats offer one. Each option lists the problems that make it unusable, each with a `code` such as `network_mismatch`, and tells whether `send` needs an `amount_sat` or accepts a comment for it. Pass an option's `kind` as `method` to `send` to pay with that kind of option; when the destination offers several usable options of the same kind, `send` pays the first one. An option without a `kind` can't be paid with `send`. The option marked `is_default` is the one `send` picks without a `method`.",
+        "description": "Parses a destination the same way the `send` endpoint does, without paying it, and lists every payment method it offers. Accepts an Ark address, BOLT11 invoice, BOLT12 offer, Lightning address, LNURL, bitcoin address, or BIP 321 URI. A BIP 321 URI can offer several methods, grouped by type rather than in URI order; the other formats offer one. Each option lists the problems that make it unusable, each with a `code` such as `network_mismatch`, and tells whether `send` needs an `amount_sat` or accepts a comment for it. An option for a lightning invoice also carries the invoice's `payment_hash` and `expires_at`; the expiry isn't checked, so it can be in the past. Pass an option's `kind` as `method` to `send` to pay with that kind of option; when the destination offers several usable options of the same kind, `send` pays the first one. An option without a `kind` can't be paid with `send`. The option marked `is_default` is the one `send` picks without a `method`.",
         "operationId": "parse_destination",
         "requestBody": {
           "content": {
@@ -3571,7 +3816,7 @@
           "wallet"
         ],
         "summary": "Refresh all VTXOs",
-        "description": "Registers the spendable VTXOs for refresh in the next Ark round, as many as one round participation holds, soonest expiry first: the server limits its number of inputs and the amount of its output, and the rest stays scheduled for a delegated refresh. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
+        "description": "Registers the spendable VTXOs for refresh in the next Ark round, as many as one round participation holds, soonest expiry first: the server limits its number of inputs and the amount of its output, and the rest stays scheduled for a delegated refresh. The input VTXOs are only locked once a round attempt starts and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
         "operationId": "refresh_all",
         "responses": {
           "200": {
@@ -3716,7 +3961,7 @@
           "wallet"
         ],
         "summary": "Refresh specific VTXOs",
-        "description": "Registers the specified VTXOs for refresh in the next Ark round, along with every VTXO that is due for a refresh: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit, as far as one round participation holds them next to the specified ones. The input VTXOs are locked immediately and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
+        "description": "Registers the specified VTXOs for refresh in the next Ark round, along with every VTXO that is due for a refresh: close to its expiry, too deep for the server to accept as an out-of-round input, or uneconomical to exit, as far as one round participation holds them next to the specified ones. The input VTXOs are only locked once a round attempt starts and will be forfeited once the round completes, yielding new VTXOs with a fresh expiry. The background daemon automatically participates in the round and progresses it to completion. Use the `rounds` endpoint to track progress.",
         "operationId": "refresh_vtxos",
         "requestBody": {
           "content": {
@@ -3781,7 +4026,7 @@
           "wallet"
         ],
         "summary": "List round participations",
-        "description": "Returns all active round participations and their current status. A round participation is created when you call one of the `refresh` endpoints and persists until the round's funding transaction is confirmed on-chain (2 confirmations on mainnet, 1 on testnet). The list can contain multiple entries—for example, a previous round awaiting on-chain confirmation alongside a newly submitted round waiting for the next server round to start. Confirmed and failed rounds are removed automatically by the background daemon.",
+        "description": "Returns all active round participations and their current status. The wallet creates a round participation when you call one of the `refresh` endpoints and when it refreshes VTXOs automatically. A participation persists until the round's funding transaction confirms on-chain. The list can contain multiple entries—for example, a previous round awaiting on-chain confirmation alongside a newly submitted round waiting for the next server round to start. Confirmed and failed rounds are removed automatically by the background daemon.",
         "operationId": "pending_rounds",
         "responses": {
           "200": {
@@ -3833,7 +4078,7 @@
         },
         "responses": {
           "200": {
-            "description": "Payment sent successfully",
+            "description": "Returns a success message. For Ark and Lightning payments, also returns the ID of the movement that records the payment. For Lightning payments, also returns the payment hash",
             "content": {
               "application/json": {
                 "schema": {
@@ -3874,7 +4119,7 @@
           "wallet"
         ],
         "summary": "Send on-chain from Ark balance",
-        "description": "Sends the specified amount to an on-chain address using the wallet's off-chain Ark balance. The on-chain transaction fee is paid on top of the specified amount. Internally creates an out-of-round transaction to consolidate VTXOs into the exact amount needed, then cooperatively sends the on-chain payment via the Ark server. To offboard entire VTXOs without specifying an amount, use `offboard/vtxos` or `offboard/all` instead.",
+        "description": "Sends the specified amount to an on-chain address using the wallet's off-chain Ark balance. The offboard fee is paid on top of the specified amount. This fee is set by the Ark server: it covers the on-chain transaction and can include a base fee and a fee that depends on the amount and on the remaining lifetime of the VTXOs. Use `GET /fees/send-onchain` to estimate it. Internally creates an out-of-round transaction to consolidate VTXOs into the exact amount needed, then cooperatively sends the on-chain payment via the Ark server. To offboard entire VTXOs without specifying an amount, use `offboard/vtxos` or `offboard/all` instead.",
         "operationId": "send_onchain",
         "requestBody": {
           "content": {
@@ -3919,7 +4164,7 @@
           "wallet"
         ],
         "summary": "Sync wallet",
-        "description": "Triggers an immediate sync of the wallet's off-chain state. Updates on-chain fee rates, processes incoming arkoor payments, resolves outgoing and incoming Lightning payments, and progresses pending rounds and boards toward confirmation. The background daemon already runs these operations automatically (e.g., Lightning every second, mailbox and boards every 30 seconds), but calling `sync` forces all of them to run immediately.",
+        "description": "Triggers an immediate sync of the wallet's off-chain state. Updates on-chain fee rates, processes incoming arkoor payments, resolves outgoing and incoming Lightning payments, and progresses pending rounds and boards toward confirmation. The background daemon already runs these operations automatically (on each new block, with at most one sync interval between passes, set by the `daemon.sync_interval_secs` config setting), but calling `sync` forces all of them to run immediately.",
         "operationId": "sync",
         "responses": {
           "200": {
@@ -5910,12 +6155,12 @@
               "null"
             ],
             "format": "int32",
-            "description": "Block height at which all exit outputs will be spendable",
+            "description": "Highest claimable height among the exits in the `awaiting-delta`, `claimable`, or `claim-in-progress` state",
             "minimum": 0
           },
           "done": {
             "type": "boolean",
-            "description": "Whether all transactions have been confirmed"
+            "description": "Whether no exit is still in the `start`, `processing`, or `awaiting-delta` state"
           },
           "error": {
             "oneOf": [
@@ -6652,6 +6897,133 @@
           }
         }
       },
+      "HtlcClaimPubkeyResponse": {
+        "type": "object",
+        "description": "Response of the HTLC claim public key endpoint.",
+        "required": [
+          "claim_pubkey"
+        ],
+        "properties": {
+          "claim_pubkey": {
+            "type": "string",
+            "description": "A new public key of this wallet. The payer of an HTLC needs it to\ncreate an HTLC that this wallet can claim."
+          }
+        }
+      },
+      "HtlcClaimRequest": {
+        "type": "object",
+        "required": [
+          "vtxos",
+          "preimage"
+        ],
+        "properties": {
+          "preimage": {
+            "type": "string",
+            "description": "The preimage of the payment hash of the HTLC, hex-encoded."
+          },
+          "vtxos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The hex-encoded HTLC VTXOs that the payer handed over. They must all\nbelong to the same HTLC."
+          }
+        }
+      },
+      "HtlcCreateRequest": {
+        "type": "object",
+        "required": [
+          "amount_sat",
+          "claim_pubkey",
+          "payment_hash",
+          "htlc_expiry"
+        ],
+        "properties": {
+          "amount_sat": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The amount of the HTLC (in satoshis).",
+            "minimum": 0
+          },
+          "claim_pubkey": {
+            "type": "string",
+            "description": "The claim public key that the claimer gave to the payer."
+          },
+          "htlc_expiry": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The block height after which the payer can take the refund. It must\nbe above the chain tip and below the expiry height of the VTXOs that\nfund the HTLC.",
+            "minimum": 0
+          },
+          "payment_hash": {
+            "type": "string",
+            "description": "The payment hash of the HTLC, hex-encoded. The claimer claims the\nHTLC with the preimage of this hash."
+          }
+        }
+      },
+      "HtlcPreimageResponse": {
+        "type": "object",
+        "description": "Response of the HTLC preimage endpoint.",
+        "properties": {
+          "preimage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The preimage of the payment hash. Absent if the wallet does not know\nit."
+          }
+        }
+      },
+      "HtlcVtxoInfo": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/VtxoInfo",
+            "description": "The VTXO details."
+          },
+          {
+            "type": "object",
+            "required": [
+              "payment_hash",
+              "claim_pubkey",
+              "refund_pubkey",
+              "htlc_expiry",
+              "claim_exit_delta",
+              "encoded"
+            ],
+            "properties": {
+              "claim_exit_delta": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The relative timelock, in blocks, of the claim in an emergency exit.",
+                "minimum": 0
+              },
+              "claim_pubkey": {
+                "type": "string",
+                "description": "The public key of the claimer, who claims the HTLC with the preimage."
+              },
+              "encoded": {
+                "$ref": "#/components/schemas/EncodedVtxo",
+                "description": "Hex-encoded serialized HTLC VTXO. The payer hands it to the claimer,\nwho passes it to the HTLC claim endpoint."
+              },
+              "htlc_expiry": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The block height after which the payer can take the refund.",
+                "minimum": 0
+              },
+              "payment_hash": {
+                "type": "string",
+                "description": "The payment hash of the HTLC."
+              },
+              "refund_pubkey": {
+                "type": "string",
+                "description": "The public key of the payer, who takes the refund after the HTLC\nexpiry."
+              }
+            }
+          }
+        ],
+        "description": "An HTLC VTXO of an HTLC between two users."
+      },
       "ImportVtxoRequest": {
         "type": "object",
         "required": [
@@ -6715,12 +7087,23 @@
       "InvoiceInfo": {
         "type": "object",
         "required": [
-          "invoice"
+          "invoice",
+          "payment_hash",
+          "expires_at"
         ],
         "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The time after which the invoice can no longer be paid"
+          },
           "invoice": {
             "type": "string",
             "description": "The invoice string"
+          },
+          "payment_hash": {
+            "type": "string",
+            "description": "The payment hash of the invoice\n\nUse it to look up the Lightning receive."
           }
         }
       },
@@ -6816,7 +7199,7 @@
               "string",
               "null"
             ],
-            "description": "An optional comment, only supported when paying to lightning addresses"
+            "description": "An optional comment, only supported when paying to lightning addresses and LNURL"
           },
           "destination": {
             "type": "string",
@@ -6842,6 +7225,15 @@
           "message": {
             "type": "string",
             "description": "Success message"
+          },
+          "movement_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The movement that records this payment in the wallet history.",
+            "minimum": 0
           },
           "payment_hash": {
             "type": [
@@ -7241,7 +7633,7 @@
               "null"
             ],
             "format": "date-time",
-            "description": "The action responsible for registering the movement."
+            "description": "When the movement finished. Not set while the movement is still pending."
           },
           "created_at": {
             "type": "string",
@@ -7505,7 +7897,7 @@
           "fixed_additional_vb": {
             "type": "integer",
             "format": "int64",
-            "description": "Fixed number of virtual bytes charged offboard on top of the output size\n\nThe fee for an offboard will be this value, plus the offboard output virtual size,\nmultiplied with the offboard fee rate, plus the `base_fee`, and plus the additional fee\ncalculated with the `ppm_expiry_table`.",
+            "description": "Fixed number of virtual bytes charged offboard on top of the output size\n\nThe fee for an offboard will be this value, plus the offboard output script size,\nmultiplied with the offboard fee rate, plus the `base_fee`, and plus the additional fee\ncalculated with the `ppm_expiry_table`.",
             "minimum": 0
           },
           "ppm_expiry_table": {
@@ -7796,6 +8188,14 @@
             },
             "description": "Problems that make this option unusable, such as a network mismatch.\nThe option can only be paid when this list is empty."
           },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a lightning invoice expires and can no longer be paid. Empty for\nevery other method. Parsing doesn't check the expiry, so this can be\nin the past."
+          },
           "is_default": {
             "type": "boolean",
             "description": "Whether the `send` endpoint picks this option when no `method` is given"
@@ -7814,6 +8214,13 @@
           "method": {
             "$ref": "#/components/schemas/PaymentMethod",
             "description": "The payment method"
+          },
+          "payment_hash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The payment hash of a lightning invoice. Empty for every other method,\nincluding an offer, a lightning address or LNURL, because those only\nresolve to an invoice when paid."
           },
           "requires_amount": {
             "type": "boolean",
@@ -8495,7 +8902,7 @@
               "string",
               "null"
             ],
-            "description": "An optional comment, only supported when paying to lightning addresses"
+            "description": "An optional comment, only supported when paying to lightning addresses and LNURL"
           },
           "destination": {
             "type": "string",
@@ -8532,6 +8939,15 @@
           "message": {
             "type": "string",
             "description": "Success message"
+          },
+          "movement_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The movement that records this payment in the wallet history, when\nthe destination resolved to an Ark or lightning payment.",
+            "minimum": 0
           },
           "payment_hash": {
             "type": [
@@ -9123,6 +9539,10 @@
     {
       "name": "history",
       "description": "Inspect and annotate wallet movement history."
+    },
+    {
+      "name": "htlcs",
+      "description": "Create and claim HTLCs between two Ark users."
     },
     {
       "name": "lightning",

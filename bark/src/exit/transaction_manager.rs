@@ -9,7 +9,7 @@ use ark::vtxo::Full;
 use ark::Vtxo;
 use bitcoin_ext::{BlockDelta, BlockHeight, TransactionExt, TxStatus};
 
-use crate::chain::{BroadcastError, ChainSource};
+use crate::chain::{BroadcastError, CachedChainSource};
 use crate::exit::models::{
 	ChildTransactionInfo, ExitChildStatus, ExitError, ExitTransactionPackage, ExitTxOrigin, FeeInfo,
 	TransactionInfo,
@@ -26,7 +26,7 @@ const SPEND_CONFIRMATIONS: BlockDelta = BlockDelta::new(6);
 
 pub struct ExitTransactionManager {
 	persister: Arc<dyn BarkPersister>,
-	chain_source: Arc<ChainSource>,
+	chain_source: Arc<CachedChainSource>,
 	packages: Vec<Arc<RwLock<ExitTransactionPackage>>>,
 	index: HashMap<Txid, Weak<RwLock<ExitTransactionPackage>>>,
 	status: HashMap<Txid, TxStatus>,
@@ -38,7 +38,7 @@ pub struct ExitTransactionManager {
 impl ExitTransactionManager {
 	pub fn new(
 		persister: Arc<dyn BarkPersister>,
-		chain_source: Arc<ChainSource>,
+		chain_source: Arc<CachedChainSource>,
 	) -> anyhow::Result<Self> {
 		Ok(ExitTransactionManager {
 			persister,
@@ -161,7 +161,12 @@ impl ExitTransactionManager {
 
 	pub async fn sync(&mut self) -> anyhow::Result<(), ExitError> {
 		trace!("Syncing exit transaction manager");
-		self.update_tx_statuses().await
+		self.update_tx_statuses(true).await
+	}
+
+	pub(crate) async fn sync_without_broadcast(&mut self) -> anyhow::Result<(), ExitError> {
+		trace!("Syncing exit transaction manager without broadcasting");
+		self.update_tx_statuses(false).await
 	}
 
 	/// Refreshes the chain status of a single exit transaction and returns it.
@@ -172,7 +177,7 @@ impl ExitTransactionManager {
 		self.tx_status(txid).await
 	}
 
-	async fn update_tx_statuses(&mut self) -> anyhow::Result<(), ExitError> {
+	async fn update_tx_statuses(&mut self, broadcast_local: bool) -> anyhow::Result<(), ExitError> {
 		let tip = self.tip().await?;
 		let keys = self.status.keys().cloned().collect::<Vec<_>>();
 		for txid in keys {
@@ -190,7 +195,7 @@ impl ExitTransactionManager {
 			// reports a tx as mempool while bitcoind's mempool has already evicted or
 			// confirmed it). Log and move on — the next sync tick will retry. Each exit's
 			// own `progress()` call surfaces fatal problems via its per-VTXO error field.
-			if let Err(e) = self.update_one_tx_status(txid, tip, true).await {
+			if let Err(e) = self.update_one_tx_status(txid, tip, broadcast_local).await {
 				warn!("Failed to update status for exit tx {}: {:#}", txid, e);
 			}
 		}
@@ -550,8 +555,10 @@ impl ExitTransactionManager {
 			.map_err(|e| ExitError::TipRetrievalFailure { error: e.to_string() })
 	}
 
+	/// Fetches the status of `txid` from the chain. The manager keeps its own statuses, so
+	/// each fetch must bypass the cache of the chain source.
 	async fn get_tx_status(&self, txid: Txid) -> anyhow::Result<TxStatus, ExitError> {
-		self.chain_source.tx_status(txid).await
+		self.chain_source.refresh_tx_status(txid).await
 			.map_err(|e| ExitError::TransactionRetrievalFailure { txid, error: e.to_string() })
 	}
 
@@ -817,7 +824,7 @@ mod test {
 	fn manager() -> (ExitTransactionManager, Connection) {
 		let (path, conn) = in_memory_db();
 		let db = SqliteClient::open(path).unwrap();
-		let chain = Arc::new(ChainSource::offline_for_test(Network::Regtest));
+		let chain = Arc::new(CachedChainSource::offline_for_test(Network::Regtest));
 		(ExitTransactionManager::new(Arc::new(db), chain).unwrap(), conn)
 	}
 

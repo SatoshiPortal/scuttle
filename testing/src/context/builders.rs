@@ -1,7 +1,9 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
+use ark::musig;
 use bark::{BarkNetwork, OpenWalletArgs, WalletSeed};
 use bark::onchain::{OnchainWallet, OnchainWalletTrait};
 use bark::persist::BarkPersister;
@@ -15,6 +17,8 @@ use tokio::fs;
 use crate::constants::BOARD_CONFIRMATIONS;
 use crate::lock_manager::WalletLockManager;
 use crate::daemon::barkd::{Barkd, BarkdChainSource};
+use crate::daemon::cosignerd::{Cosignerd, CosignerdConfig};
+use crate::http_proxy::{HttpProxy, HttpProxyHandler};
 use crate::daemon::watchmand::Watchmand;
 use crate::{Bark, Bitcoind, Captaind, Lightningd, LightningdConfig};
 use crate::util::{poll_interval, FutureExt};
@@ -329,6 +333,7 @@ impl<'a> BarkdBuilder<'a> {
 		for arg in self.args {
 			daemon.add_arg(arg);
 		}
+		daemon.set_board_wait(self.ctx.board_wait(self.srv));
 		daemon.start().await.expect("failed to start barkd");
 
 		let (mnemonic, birthday_height) = match (self.mnemonic, self.birthday_height) {
@@ -490,7 +495,7 @@ impl<'a> BarkBuilder<'a> {
 		let birthday = mnemonic.as_ref().map(|_| BlockHeight::new(0));
 		let bark = Bark::try_new_with_create_opts(
 			&self.name, datadir, BarkNetwork::Regtest, cfg, bitcoind, mnemonic, birthday, false, self.exec,
-		).await?;
+		).await?.with_board_wait(self.ctx.board_wait(self.srv));
 
 		let fund_amount = self.fund_amount.or_else(|| {
 			if self.board_amounts.is_empty() {
@@ -685,6 +690,7 @@ impl<'a> BarkSdkBuilder<'a> {
 				self.ctx.await_transaction(board.funding_tx.compute_txid()).await;
 			}
 			self.ctx.generate_blocks(BOARD_CONFIRMATIONS).await;
+			wallet.chain().invalidate_caches().await;
 			wallet.sync_pending_boards().await?;
 		} else if !self.board_amounts.is_empty() {
 			self.ctx.try_board(&wallet, &self.board_amounts).await?;
@@ -750,6 +756,76 @@ impl<'a> LightningdBuilder<'a> {
 			}
 		}.wait_millis(5000).await;
 
+		ret
+	}
+}
+
+pub struct CosignerdBuilder<'a> {
+	ctx: &'a TestContext,
+	name: String,
+	coordinators: Vec<bitcoin::secp256k1::PublicKey>,
+	mod_cfg: Option<Box<dyn FnOnce(&mut CosignerdConfig)>>,
+	proxy: Option<Arc<dyn HttpProxyHandler>>,
+}
+
+impl<'a> CosignerdBuilder<'a> {
+	pub(super) fn new(ctx: &'a TestContext, name: impl AsRef<str>) -> Self {
+		CosignerdBuilder {
+			ctx,
+			name: name.as_ref().to_owned(),
+			coordinators: Vec::new(),
+			mod_cfg: None,
+			proxy: None,
+		}
+	}
+
+	/// Serve only the listed coordinators. Without any, anyone is served.
+	pub fn coordinator(mut self, pubkey: bitcoin::secp256k1::PublicKey) -> Self {
+		self.coordinators.push(pubkey);
+		self
+	}
+
+	/// Changes the cosigner's config. Its `listen` and `domain` are set when
+	/// it starts.
+	pub fn cfg(mut self, f: impl FnOnce(&mut CosignerdConfig) + 'static) -> Self {
+		self.mod_cfg = Some(Box::new(f));
+		self
+	}
+
+	/// Puts a proxy in front of the cosigner. The cosigner takes the proxy's
+	/// address as its domain, so the registry and servers reach it there.
+	pub fn proxy(mut self, handler: impl HttpProxyHandler) -> Self {
+		self.proxy = Some(Arc::new(handler));
+		self
+	}
+
+	/// Starts the cosigner with a fresh identity key.
+	pub async fn create(self) -> Cosignerd {
+		let proxy = match self.proxy {
+			Some(handler) => Some(HttpProxy::start(handler).await),
+			None => None,
+		};
+		let mut rng = bitcoin::secp256k1::rand::thread_rng();
+		let identity_key = bitcoin::secp256k1::SecretKey::new(&mut rng).secret_bytes();
+		let mut cfg = CosignerdConfig {
+			data_dir: self.ctx.datadir.join(&self.name),
+			coordinators: self.coordinators.into_iter().map(musig::pubkey_to).collect(),
+			// a server asks its cosigners for a full round, 4^8 outputs for a test server
+			max_nonces: 21845,
+			max_cosign_body_bytes: 128 * 1024 * 1024,
+			// set when it starts
+			listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+			domain: String::new(),
+		};
+		if let Some(mod_cfg) = self.mod_cfg {
+			mod_cfg(&mut cfg);
+		}
+		let domain = proxy.as_ref().map(|p| p.domain());
+		let ret = Cosignerd::new(&self.name, identity_key, domain, cfg);
+		ret.start().await.expect("cosignerd failed to start");
+		if let Some(proxy) = proxy {
+			proxy.set_upstream(ret.url());
+		}
 		ret
 	}
 }

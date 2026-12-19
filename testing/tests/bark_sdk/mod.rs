@@ -13,6 +13,7 @@ mod balance;
 mod board;
 mod exit;
 mod expiry_payout;
+mod htlc;
 mod import;
 mod intra_ark_fees;
 mod lightning;

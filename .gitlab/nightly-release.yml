@@ -34,12 +34,17 @@ assign-version:
 
 build-nightly:
   stage: build
+  # Compiles a lot: keep these on the capped runner (few slots, big memory limit).
+  tags:
+    - heavy
   extends: .nightly-rules
   needs:
     - assign-version
   script:
     - cat VERSION
-    - bash contrib/ci-env/ci.sh bash -c "just nix-build-bark-linux"
+    - bash contrib/ci-env/ci.sh bash -c "just _nix-build-collect bark x86_64-unknown-linux-gnu"
+    - bash contrib/ci-env/ci.sh bash -c "just _nix-build-collect bark aarch64-unknown-linux-musl"
+    - bash contrib/ci-env/ci.sh bash -c "just _nix-build-collect bark armv7-unknown-linux-musleabihf"
     - cp ./build/bark-x86_64-unknown-linux-gnu         bark-linux-x86_64
     - cp ./build/barkd-x86_64-unknown-linux-gnu        barkd-linux-x86_64
     - cp ./build/bark-cli-x86_64-unknown-linux-gnu     bark-cli-linux-x86_64

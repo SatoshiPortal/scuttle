@@ -6,6 +6,177 @@ https://docs.second.tech/changelog/changelog/
 
 Below is a more detailed summary for each version.
 
+# v0.9.3
+
+0.9.3 is a hotpatch. The bark and barkd binaries of 0.9.2 are broken. Do not
+use them.
+
+- `bark`
+  - Fix a panic on the first TLS connection of bark and barkd
+    The 0.9.2 binaries panic when they connect to the Ark server, Esplora or
+    an NWC relay. The build enabled two rustls crypto providers and rustls
+    cannot pick one. bark and barkd now install the ring provider at startup.
+    [#3006](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/3006)
+
+- `server`
+  - Add `watchmand rpc wallet`
+    Shows the address, balance and UTXOs of the wallet that pays for fee bumps.
+    [#3001](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/3001)
+
+# v0.9.2
+
+- `ark-lib`
+  - Add `HtlcVtxoPolicy`, an HTLC between two users cosigned by the server
+    Third parties can offer hash-locked contracts, like Lightning swaps, on an
+    existing Ark server. The arkoor builder can spend an HTLC VTXO through its
+    cosigned claim or refund clause.
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+    - **BREAKING:** `VtxoPolicy` and `VtxoPolicyKind` have a new `Htlc` variant.
+    - **BREAKING:** `ArkoorCosignAttestation::verify` takes the pubkey that
+      cosigns the input spend and returns `secp256k1::Error`.
+    - **BREAKING:** `VtxoClause` has new `TimelockSign_v2`,
+      `DelayedTimelockSign_v2` and `HashDelaySign_v2` variants.
+    - **BREAKING:** `ArkoorCosignRequest` has a new `input_spend` field.
+    - **BREAKING:** `scripts::verify_partial_sig` takes the tweak as an
+      `Option<TapTweakHash>`.
+  - Accept a `VtxoStatusAttestation` from either party of an HTLC VTXO
+    The claim party and the refund party can both ask the server whether
+    their HTLC VTXO is spent.
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+  - Add `Vtxo::has_script_arkoor_genesis`
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+
+- `bark`
+  - Add HTLCs between two users
+    The payer creates an HTLC with `Wallet::create_htlc` and the claimer
+    claims it with the preimage through `Wallet::claim_htlc`. Each side has
+    one `bark.htlc` movement, `send` for the payer and `receive` for the
+    claimer, that stays pending until the HTLC is settled. A sync of the payer
+    notices the claim and stores the preimage, which `Wallet::htlc_preimage`
+    returns, or it takes the refund after the HTLC expiry.
+    The wallet registers the HTLC VTXOs for emergency exit when the server
+    does not co-sign a claim or a refund in time.
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+    - **BREAKING:** `BarkPersister` has two new required methods,
+      `store_htlc_preimage` and `get_htlc_preimage`.
+    - **BREAKING:** `WalletActionCheckpoint` has new `HtlcSend` and
+      `HtlcReceive` variants.
+  - Cache the answers of the chain source in the new `CachedChainSource`
+    Concurrent callers share one request to the chain source, so a sync sends
+    fewer requests to Esplora or bitcoind. A running tip watcher keeps the
+    cached tip up to date. Esplora requests now time out after 60 seconds.
+    [#2846](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2846)
+    - **BREAKING:** `Wallet::chain` returns `&Arc<CachedChainSource>` instead
+      of `&Arc<ChainSource>`.
+    - **BREAKING:** `ChainSource::new` no longer takes `fallback_fee`. Pass it
+      to `CachedChainSource::new`.
+    - **BREAKING:** `OnchainWalletTrait::sync` and `OnchainWallet::sync`,
+      `send`, `send_many` and `drain` take a `&CachedChainSource`.
+    - **BREAKING:** `fee_rates`, `update_fee_rates`, `tip_watcher`,
+      `last_observed_tip` and `invalidate_caches` moved from `ChainSource` to
+      `CachedChainSource`.
+  - Fix rounds that the wallet failed but the Ark server finished
+    A wallet that missed the end of a round released input VTXOs that the Ark
+    server had spent, and did not get its new VTXOs. The wallet now asks the
+    Ark server for the round status and gets its new VTXOs.
+    [#2978](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2978)
+  - Resume an interrupted recovery from seed in the daemon
+    Before, only `Wallet::sync` resumed a recovery from seed that was not
+    done, so a wallet that relies on the daemon kept the missing VTXOs locked
+    until it restarted. A recovery that had yet to read the mailbox also held
+    up received arkoor payments. The daemon now resumes the recovery on every
+    sync, and retries the recovery backup of VTXOs whose backup failed.
+    [#2986](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2986)
+
+- `bark-ffi`
+  - Correct the `WalletOpenArgs` and `stop_daemon_wait` docs
+    The `run_daemon` doc now says what the daemon does and what apps must call
+    without it. Apps must call `stop_daemon_wait` before they open a wallet
+    again right after they release it.
+    [#2959](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2959)
+  - Expose the missing `ArkInfo` fields
+    Apps can check a board, refresh or offboard against the Ark server's
+    limits before they send it, and show its terms of service link.
+    [#2960](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2960)
+    - Added `max_board_amount_sats`, `max_round_amount_sats`,
+      `max_round_participation_inputs`, `max_offboard_inputs`,
+      `mailbox_pubkey` and `tos_link`
+  - Return typed results from `refresh_vtxos` and `maintenance_refresh`
+    Apps can read the round status and tell a self-signed refresh from a
+    delegated one, instead of parsing a debug string.
+    [#2961](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2961)
+    - **BREAKING:** `refresh_vtxos` returns a `RoundStatus` instead of a string
+    - **BREAKING:** `maintenance_refresh` returns a `MaintenanceRefresh`
+      instead of a string: `SelfSigned` with the round status, or `Delegated`
+      with the round state id
+  - Expose the refresh schedule settings in the wallet config
+    Apps can set `vtxo_refresh_schedule_margin`,
+    `vtxo_refresh_participation_delta` and `vtxo_refresh_schedule_grace`.
+    Before, a `vtxo_refresh_expiry_threshold` that did not fit with their
+    defaults made the wallet fail to open, with an error about fields that
+    apps could not set.
+    [#2962](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2962)
+    - **BREAKING:** the three new fields of the uniffi `Config` record have no
+      default, so Kotlin and Swift code that builds a `Config` must pass them
+  - Fix `board_psbt` refusing the PSBT for an address from `board_funding_address`
+    The funding script commits to the server's board cosign session, but
+    `BoardFundingInfo` dropped it. `board_psbt` then expected the legacy
+    funding script and refused the PSBT. The new optional `session` field
+    keeps the session.
+    [#2972](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2972)
+    - Added the `BoardCosignSession` record
+    - The `board_funding_address` and `board_psbt` docs now say to call
+      `board_psbt` soon, to broadcast the funding transaction only after it
+      returns, and to make a new funding address for a changed funding
+      transaction
+
+- `bark-json`
+  - Add `payment_hash` and `expires_at` to `InvoiceInfo`
+    Both are `None` only when you parse output from an older Bark version.
+    [#2970](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2970)
+
+- `bark-rest`
+  - Add HTLC endpoints to barkd
+    `/api/v1/htlcs` creates and claims HTLCs between two users, generates a
+    new public key for the claimer, returns the preimage that a claim revealed
+    and lists the HTLC VTXOs. barkd takes the refund of an HTLC that nobody
+    claimed after its expiry.
+    `bark-cli htlc` has the same commands.
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+  - Return the payment hash and expiry time when you create an invoice
+    `POST /api/v1/lightning/receives/invoice` and `/receives/invoice/for-address`
+    now return `payment_hash` and `expires_at` with the invoice. You can track
+    the receive by its payment hash immediately, without a decode of the invoice.
+    [#2970](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2970)
+
+- `server`
+  - Add the `RequestHtlcClaimCosign`, `RequestHtlcRefundCosign` and
+    `CheckHtlcSettlement` RPCs
+    The server cosigns the claim and refund of an HTLC VTXO between two users.
+    The payer of an HTLC gets the preimage that the claimer revealed from
+    `CheckHtlcSettlement`. When an HTLC VTXO that was claimed or refunded is
+    exited, the watchman broadcasts the spend that the server cosigned.
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+  - Cosign a repeated arkoor request again after its input expired
+    A client that lost the response to a cosign request sends it again. The
+    server marked the inputs as spent the first time, so refusing the repeat
+    left the client without its outputs.
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+  - Tell old clients to update when their mailbox holds a script arkoor VTXO
+    `ReadMailbox` and `SubscribeMailbox` return an error to a client on a
+    protocol version from before the script arkoor genesis transition, which
+    cannot decode such a VTXO and would drop the payment.
+    [#2394](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2394)
+  - Record the miner fee of committed offboards
+    New counter `offboard_miner_fee_sat`, so net offboard revenue
+    no longer needs explorer lookups. The fee is stored in a new
+    `offboards.onchain_fee_sat` column (0 for older rows).
+    [#2958](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2958)
+  - Store the mailbox id of interactive round participations
+    Wallets can then get the round status when
+    `round_status_attestation_required` is set.
+    [#2978](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2978)
+
 # v0.9.1
 
 - `ark-lib`
@@ -41,13 +212,21 @@ Below is a more detailed summary for each version.
     - **BREAKING:** The attestation `verify` methods now return
       `AttestationVerifyError` instead of `secp256k1::Error`.
     - **BREAKING:** `VtxoTreeSpec::new` now returns
-      `Result<VtxoTreeSpec, NoUserPubkeyError>`. It fails if a leaf policy
-      has no user pubkey.
+      `Result<VtxoTreeSpec, LeafKeyError>`. It fails if a leaf policy
+      has no user pubkey, or if a leaf key is a server key.
   - Advertise the round participation limits in `ArkInfo`
     The new `max_round_participation_inputs` and `max_round_amount` let a
     client stay within what the server accepts. Both are `None` when unset.
-    [#2885](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2885)
+    [#2918](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2918)
     - **BREAKING:** An `ArkInfo` struct literal needs the two new fields.
+  - Refuse the server pubkey as a client pubkey
+    Arkoor outputs, board user keys and round leaves no longer accept a
+    server key as the client key.
+    [#2915](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2915)
+    - **BREAKING:** `ArkoorConstructionError` has a new `ServerKeyAsUserKey`
+      variant.
+    - **BREAKING:** The legacy `BoardBuilder::new_for_cosign` now returns a
+      `Result` and fails with `UserKeyIsServerKey`.
   - Remove `EXIT_TX_WEIGHT`
     Nothing used it.
     [#2923](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2923)
@@ -90,6 +269,18 @@ Below is a more detailed summary for each version.
       `PaidInvoice` and `bark_nwc::Connection`
     - Existing sqlite wallets keep their timestamps, no migration needed
     - CLI and REST JSON look the same, still with your local offset
+  - Credit a received arkoor only once the server registers it
+    A received arkoor payment counts toward the balance only after the Ark
+    server registers its VTXOs. Until then it shows as a pending movement.
+    A payment whose VTXOs were double spent on-chain is not credited.
+    [#2845](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2845)
+    - `WalletActionCheckpoint` has a new `ArkoorReceive`
+      variant.
+  - Deprecate locking VTXOs on a movement
+    [#2848](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2848)
+    - **BREAKING:** `From<MovementId> for VtxoLockHolder` is removed.
+    - `VtxoLockHolder::Movement` is deprecated. Lock VTXOs with an action
+      holder.
   - Board through the new board protocol
     A board VTXO becomes spendable once the server trusts its funding
     transaction. Boards started with an older bark finish through the legacy
@@ -101,6 +292,8 @@ Below is a more detailed summary for each version.
       `get_board`.
     - **BREAKING:** `WalletActionCheckpoint::Board` holds the new board action.
       Boards from an older bark are `WalletActionCheckpoint::BoardLegacy`.
+    - The new protocol needs a server on 0.9.1 or later.
+      Upgrade the server before the wallets.
   - Fix Lightning receives failing when the chain tip advances after the server
     commits to the receive grant
     Bark now reserves two additional CLTV blocks between grant commitment and
@@ -133,6 +326,10 @@ Below is a more detailed summary for each version.
       `RefreshStrategy::should_refresh_if_must`.
     - `Wallet::run_refresh_manager`, `Wallet::flush_refresh_schedule` and
       `RefreshManager::reports` keep the schedule current without the daemon.
+  - A waiting drive waits for an action that another driver holds
+    [#2905](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2905)
+    - **BREAKING:** `LockManager::try_lock` now returns
+      `anyhow::Result<Option<Box<dyn LockGuard>>>`.
   - Record the destination VTXOs of arkoor sends
     An arkoor send movement now lists the VTXOs that the send creates for the
     destination, in `metadata.destination_vtxos`. A sender can give these IDs to
@@ -147,8 +344,9 @@ Below is a more detailed summary for each version.
   - `bark create --force` validates the options before it deletes an existing wallet
     Before, a `bark create --force` that could not succeed still removed the
     old wallet, for example when config flags were combined with an existing
-    config file. The command now refuses invalid options first, so the old
-    wallet stays intact.
+    config file. The command now refuses invalid options first. A failure
+    after that check, for example a chain source that cannot be reached,
+    still happens after the old wallet is deleted.
     [#2927](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2927)
   - Pay at South African merchants by scanning their QR code
     `Wallet::parse_payment_request` now recognizes the merchant QR formats
@@ -159,7 +357,8 @@ Below is a more detailed summary for each version.
   - Add a `POST /api/v1/wallet/parse-destination` endpoint to barkd
     It parses a destination like `send` does, without paying it, and lists
     every payment method it offers. Apps can show the options of a BIP 321 URI
-    and why an option can't be used, then pass the chosen `kind` to `send`.
+    and why an option can't be used, then pass the chosen `kind` to `send` as
+    `method`.
     [#2933](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2933)
   - Remove the deprecated server access token
     The server stopped enforcing access tokens, so bark no longer sends the
@@ -196,6 +395,26 @@ Below is a more detailed summary for each version.
     [#2941](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2941)
 
 - `bark-cli`
+  - The bark Docker image takes `bark` and `barkd` arguments
+    The image now starts `run.sh` through `ENTRYPOINT`. No arguments start
+    `barkd`, `bark ...` or `barkd ...` runs that binary, and any other
+    arguments go to `bark`.
+    [#2903](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2903)
+    - The wait for captaind and the regtest wallet creation now
+      run only with `BARK_REGTEST_SETUP=1`.
+  - `bark exit start --vtxo` reports the VTXOs that it cannot exit
+    Before, the command dropped such an ID without a message and exited 0.
+    It now fails before it starts any exit and names each such VTXO with the
+    reason: not in the wallet, already spent or locked by another operation.
+    A VTXO that has already exited only produces a warning.
+    [#2911](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2911)
+  - barkd reads its datadir from `BARK_DATADIR`
+    barkd picks the datadir from, in order: `--datadir`, `BARK_DATADIR`,
+    `BARKD_DATADIR` and the default. `BARKD_DATADIR` is deprecated.
+    [#2912](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2912)
+    - barkd now uses `BARK_DATADIR` when it is set, and refuses
+      to start when `BARK_DATADIR` and `BARKD_DATADIR` name different
+      directories.
   - `bark-legacy maintain` follows the `auto_refresh_strategy` setting
     [#2940](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2940)
     - **BREAKING:** The `--delegated` flag is removed. Set
@@ -209,6 +428,10 @@ Below is a more detailed summary for each version.
     [#2913](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2913)
     - **BREAKING:** No binding layer is enabled by default: enable `uniffi` or `wasm-web`
     - **BREAKING:** The crate version follows bark (0.9.1), so the default user agent becomes `bark-<lang>/0.9.1`
+  - Rename `refresh_server` to `reconnect_server`
+    [#2880](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2880)
+    - **BREAKING:** `refresh_server` is now `reconnect_server`. The browser
+      bindings name it `reconnectServer`.
   - Add `wake_daemon` to reconnect the background daemon
     Apps call it when they return to the foreground, so a server connection
     that died while they were suspended is replaced within seconds instead
@@ -227,7 +450,20 @@ Below is a more detailed summary for each version.
       `maintenance_refresh` returns the round state id of the submitted refresh
       instead of a round status.
 
+- `bark-nwc`
+  - Bind NWC clients to their connection's service key
+    A client is answered only on the service key of its own connection.
+    [#2898](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2898)
+    - **BREAKING:** `RequestHandler::handle` takes the service key as a new
+      second argument.
+    - **BREAKING:** `ConnectionStore::authorise` takes the service key as a
+      new second argument.
+
 - `bark-rest`
+  - `GET /notifications/wait` waits for new notifications when `since` is absent
+    [#2836](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2836)
+    - Without `since`, the endpoint no longer returns the
+      buffered notifications. Pass a `since` from before them to get them.
   - Refresh endpoints take along the VTXOs due for a refresh
     `/refresh/all` and `/refresh/counterparty` take at most one round
     participation of VTXOs, soonest expiry first. `GET /rounds` lists the
@@ -236,13 +472,18 @@ Below is a more detailed summary for each version.
   - Report the round participation limits in `GET /ark-info`
     Adds `max_round_participation_inputs` and `max_round_amount`, `null`
     when the server sets no limit.
-    [#2885](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2885)
+    [#2918](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2918)
   - Remove the deprecated server access token
     The server no longer enforces access tokens.
     [#2937](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2937)
     - **BREAKING:** Removed `ark_server_access_token` from `CreateWalletRequest`
 
 - `server`
+  - Rename the on-chain exit metrics
+    [#2741](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2741)
+    - The metrics `unilateral_exit_counter` and
+      `unilateral_exit_volume` are now `onchain_exit_counter` and
+      `onchain_exit_volume`.
   - Fix a bug found by [Loupe](https://github.com/project-loupe/loupe) and, one day later, by [MrHodl](https://github.com/MrHodlX)
     The server stored all of a round's mailbox messages under one checkpoint.
     When two participations in a round shared a mailbox, every later read of
@@ -315,11 +556,11 @@ Below is a more detailed summary for each version.
   - Report the scheduled height in the round participation status
     A wallet that rebuilds a delegated participation from the server keeps the
     height its refresh was scheduled for.
-    [#2885](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2885)
+    [#2918](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2918)
   - Advertise the round participation limits in `ArkInfo`
     `max_round_participation_inputs` (1000) and `max_round_amount` let
     clients keep their round participations within what the server accepts.
-    [#2885](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2885)
+    [#2918](https://gitlab.com/ark-bitcoin/bark/-/merge_requests/2918)
   - Name the in-flight inputs in a refused `RequestArkoorCosign`
     An input another request of the client holds is listed under
     `in-flight-inputs`, so the client retries instead of giving up.

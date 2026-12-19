@@ -156,7 +156,7 @@ use ark::vtxo::policy::signing::VtxoSigner;
 use bitcoin_ext::{BlockHeight, P2TR_DUST, TxStatus};
 
 use crate::Wallet;
-use crate::chain::ChainSource;
+use crate::chain::CachedChainSource;
 use crate::exit::bdk::should_rbf;
 use crate::exit::transaction_manager::ExitTransactionManager;
 use crate::onchain::{MakeCpfpFees, DEFAULT_INCREMENTAL_RELAY_FEE};
@@ -168,7 +168,7 @@ use crate::persist::BarkPersister;
 use crate::persist::models::StoredExit;
 use crate::psbtext::PsbtInputExt;
 use crate::subsystem::{ExitMovement, Subsystem};
-use crate::vtxo::VtxoStateKind;
+use crate::vtxo::{VtxoState, VtxoStateKind};
 
 /// What is known about the CPFP child of a pending exit transaction.
 pub(crate) enum ChildState {
@@ -213,7 +213,7 @@ struct UnconfirmedExitParents {
 pub(crate) struct ExitInner {
 	tx_manager: ExitTransactionManager,
 	persister: Arc<dyn BarkPersister>,
-	chain_source: Arc<ChainSource>,
+	chain_source: Arc<CachedChainSource>,
 	movement_manager: Arc<MovementManager>,
 
 	exit_vtxos: Vec<ExitVtxo>,
@@ -343,7 +343,7 @@ impl ExitInner {
 	}
 
 	/// Initializes pending exits and refreshes the chain view of their transaction packages.
-	async fn refresh_tx_state(&mut self) -> anyhow::Result<()> {
+	async fn refresh_tx_state(&mut self, broadcast: bool) -> anyhow::Result<()> {
 		for exit in &mut self.exit_vtxos {
 			if !exit.is_initialized() {
 				match exit.initialize(&mut self.tx_manager, &*self.persister).await {
@@ -354,7 +354,11 @@ impl ExitInner {
 				}
 			}
 		}
-		self.tx_manager.sync().await?;
+		if broadcast {
+			self.tx_manager.sync().await?;
+		} else {
+			self.tx_manager.sync_without_broadcast().await?;
+		}
 		Ok(())
 	}
 
@@ -463,7 +467,7 @@ pub struct Exit {
 impl Exit {
 	pub(crate) async fn new(
 		persister: Arc<dyn BarkPersister>,
-		chain_source: Arc<ChainSource>,
+		chain_source: Arc<CachedChainSource>,
 		movement_manager: Arc<MovementManager>,
 	) -> anyhow::Result<Exit> {
 		let tx_manager = ExitTransactionManager::new(persister.clone(), chain_source.clone())?;
@@ -580,6 +584,26 @@ impl Exit {
 		guard.exit_statuses(entries, include_history, include_transactions).await
 	}
 
+	/// Moves an Exited VTXO without a stored exit back to Spendable, unless an exit was
+	/// started for it meanwhile. Returns whether it was released.
+	///
+	/// Holds the exit lock, so no exit can be started for it concurrently.
+	pub(crate) async fn release_vtxo_without_exit(&self, vtxo_id: VtxoId) -> anyhow::Result<bool> {
+		let guard = self.inner.write().await;
+		if guard.exit_vtxos.iter().any(|ev| ev.id() == vtxo_id) {
+			return Ok(false);
+		}
+		// A canceled entry predates the claim, see Wallet::sync_force_exited_vtxos.
+		let entry = guard.persister.get_exit_vtxo_entry(&vtxo_id).await?;
+		if entry.is_some_and(|e| e.state.kind() != ExitStateKind::Canceled) {
+			return Ok(false);
+		}
+		guard.persister.update_vtxo_states_checked(
+			&[vtxo_id], VtxoState::Spendable, &[VtxoStateKind::Exited],
+		).await?;
+		Ok(true)
+	}
+
 	/// Returns whether a VTXO has an active or completed unilateral exit.
 	pub async fn is_exiting(&self, vtxo_id: VtxoId) -> bool {
 		let guard = self.inner.read().await;
@@ -683,10 +707,14 @@ impl Exit {
 	/// Cancels the unilateral exit for the given VTXO.
 	///
 	/// Only exits still in their abortable window can be canceled — i.e. before the *final* exit
-	/// transaction has been broadcast (see [ExitState::is_cancelable]); shared ancestor
-	/// transactions may already be on-chain. Because starting an exit never touches the VTXO,
-	/// there's nothing to undo on the VTXO side: it stays spendable and a fresh exit can be
-	/// started for it later.
+	/// transaction, which funds the VTXO, has been broadcast (see [ExitState::is_cancelable]);
+	/// shared ancestor transactions may already be on-chain. Because starting an exit never
+	/// touches the VTXO, there's nothing to undo on the VTXO side: it stays spendable and a fresh
+	/// exit can be started for it later.
+	///
+	/// An exit adopted by [Wallet::sync_force_exited_vtxos] can't be canceled, as its final
+	/// transaction is on-chain already. Should that transaction leave the chain, a cancel
+	/// succeeds and that scan releases the VTXO.
 	///
 	/// Canceling an already-canceled exit is a no-op, so retries are safe.
 	///
@@ -782,8 +810,27 @@ impl Exit {
 		&self,
 		wallet: &Wallet,
 	) -> anyhow::Result<Option<Vec<ExitProgressStatus>>> {
+		self.progress_exits_inner(wallet, true).await
+	}
+
+	/// Refreshes and progresses exits without broadcasting or rebroadcasting transactions.
+	///
+	/// This updates persisted exit state and movement bookkeeping. It does not create CPFPs.
+	/// Call [Exit::progress_exits] to permit retries of missing local transactions.
+	pub async fn progress_exits_without_broadcast(
+		&self,
+		wallet: &Wallet,
+	) -> anyhow::Result<Option<Vec<ExitProgressStatus>>> {
+		self.progress_exits_inner(wallet, false).await
+	}
+
+	async fn progress_exits_inner(
+		&self,
+		wallet: &Wallet,
+		broadcast: bool,
+	) -> anyhow::Result<Option<Vec<ExitProgressStatus>>> {
 		let mut guard = self.inner.write().await;
-		guard.refresh_tx_state().await?;
+		guard.refresh_tx_state(broadcast).await?;
 		let inner = &mut *guard;
 		let mut exit_statuses = Vec::with_capacity(inner.exit_vtxos.len());
 
@@ -795,10 +842,11 @@ impl Exit {
 
 			info!("Progressing exit for VTXO {}", ev.id());
 			let pre_state = ev.state().clone();
-			let error = match ev.progress(
+			let error = match ev.progress_with_broadcast(
 				wallet,
 				&mut inner.tx_manager,
 				true,
+				broadcast,
 			).await {
 				Ok(_) => None,
 				Err(e) => {
@@ -877,7 +925,7 @@ impl Exit {
 		wallet: &Wallet,
 	) -> anyhow::Result<()> {
 		let mut guard = self.inner.write().await;
-		guard.refresh_tx_state().await?;
+		guard.refresh_tx_state(true).await?;
 		let inner = &mut *guard;
 		for exit in &mut inner.exit_vtxos {
 			if !exit.is_initialized() {
@@ -902,8 +950,10 @@ impl Exit {
 	/// Returns one [ExitCpfpRequest] for each exit transaction that needs a CPFP child.
 	///
 	/// A request with `rbf_requirement = None` means no CPFP exists yet. A request with
-	/// `rbf_requirement = Some(...)` means a third-party CPFP is already in the mempool;
-	/// the caller can optionally provide a replacement with a higher fee rate.
+	/// `rbf_requirement = Some(...)` means a CPFP child is already in the mempool,
+	/// provided earlier by the caller or by a third party. If its fee rate is high
+	/// enough, nothing needs to be done. Otherwise the caller can provide a replacement
+	/// that follows the RBF rules.
 	/// Call [Exit::provide_cpfp_tx] to submit the child.
 	pub async fn exits_needing_cpfp(&self) -> Vec<ExitCpfpRequest> {
 		let guard = self.inner.read().await;
@@ -1256,5 +1306,261 @@ impl Exit {
 			groups.push(UnconfirmedExitParents { vtxo, parents, unconfirmed_txids });
 		}
 		Ok(groups)
+	}
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+	use std::collections::HashMap;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	use bitcoin::absolute::LockTime;
+	use bitcoin::transaction::Version;
+	use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	use tokio::net::TcpListener;
+
+	use ark::test_util::VTXO_VECTORS;
+	use bitcoin_ext::BlockHeight;
+
+	use crate::Wallet;
+	use crate::chain::CachedChainSource;
+	use crate::exit::models::{ExitTx, ExitTxOrigin, ExitTxStatus};
+	use crate::exit::{ExitState, ExitVtxo};
+	use crate::lock_manager::memory::MemoryLockManager;
+	use crate::persist::models::StoredExit;
+	use crate::vtxo::VtxoState;
+
+	const BLOCK_HASH_HEX: &str =
+		"0707070707070707070707070707070707070707070707070707070707070707";
+
+	#[derive(Clone, Copy)]
+	enum MockTxStatus {
+		NotFound,
+		Mempool,
+		Confirmed(u32),
+	}
+
+	struct MockEsplora {
+		url: String,
+		broadcasts: Arc<AtomicUsize>,
+		statuses: Arc<parking_lot::RwLock<HashMap<Txid, MockTxStatus>>>,
+		handle: tokio::task::JoinHandle<()>,
+	}
+
+	impl Drop for MockEsplora {
+		fn drop(&mut self) {
+			self.handle.abort();
+		}
+	}
+
+	impl MockEsplora {
+		async fn start(initial_statuses: HashMap<Txid, MockTxStatus>) -> Self {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let addr = listener.local_addr().unwrap();
+			let broadcasts = Arc::new(AtomicUsize::new(0));
+			let statuses = Arc::new(parking_lot::RwLock::new(initial_statuses));
+
+			let broadcasts_task = broadcasts.clone();
+			let statuses_task = statuses.clone();
+			let handle = tokio::spawn(async move {
+				loop {
+					let Ok((mut socket, _)) = listener.accept().await else {
+						break;
+					};
+					let broadcasts = broadcasts_task.clone();
+					let statuses = statuses_task.clone();
+					tokio::spawn(async move {
+						let mut buf = vec![0u8; 65536];
+						let Ok(n) = socket.read(&mut buf).await else { return };
+						if n == 0 { return; }
+						let req = String::from_utf8_lossy(&buf[..n]);
+						let first_line = req.lines().next().unwrap_or("");
+						let mut parts = first_line.split_whitespace();
+						let method = parts.next().unwrap_or("");
+						let path = parts.next().unwrap_or("");
+
+						let (status_line, content_type, body) = match (method, path) {
+							("GET", "/blocks/tip/height") => (
+								"200 OK", "text/plain", "1000".to_owned(),
+							),
+							("GET", p) if p.starts_with("/block-height/") => (
+								"200 OK", "text/plain", BLOCK_HASH_HEX.to_owned(),
+							),
+							("GET", p) if p.starts_with("/tx/") && p.contains("/outspend/") => (
+								"200 OK", "application/json", r#"{"spent":false}"#.to_owned(),
+							),
+							("GET", p) if p.starts_with("/tx/") => {
+								let txid_str = p.trim_start_matches("/tx/");
+								let status = txid_str.parse::<Txid>().ok()
+									.and_then(|txid| statuses.read().get(&txid).copied())
+									.unwrap_or(MockTxStatus::NotFound);
+								match status {
+									MockTxStatus::NotFound => (
+										"404 Not Found", "text/plain", "Transaction not found".to_owned(),
+									),
+									MockTxStatus::Mempool => (
+										"200 OK",
+										"application/json",
+										format!(
+											r#"{{"txid":"{txid_str}","version":2,"locktime":0,"vin":[],"vout":[],"size":100,"weight":400,"fee":0,"status":{{"confirmed":false}}}}"#,
+										),
+									),
+									MockTxStatus::Confirmed(height) => (
+										"200 OK",
+										"application/json",
+										format!(
+											r#"{{"txid":"{txid_str}","version":2,"locktime":0,"vin":[],"vout":[],"size":100,"weight":400,"fee":0,"status":{{"confirmed":true,"block_height":{height},"block_hash":"{BLOCK_HASH_HEX}","block_time":1700000000}}}}"#,
+										),
+									),
+								}
+							},
+							("POST", p) if p.starts_with("/txs/package") => {
+								broadcasts.fetch_add(1, Ordering::SeqCst);
+								(
+									"200 OK",
+									"application/json",
+									r#"{"package_msg":"success","tx-results":{}}"#.to_owned(),
+								)
+							},
+							("POST", "/tx") => {
+								broadcasts.fetch_add(1, Ordering::SeqCst);
+								("200 OK", "text/plain", BLOCK_HASH_HEX.to_owned())
+							},
+							_ => ("404 Not Found", "text/plain", "not found".to_owned()),
+						};
+
+						let resp = format!(
+							"HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len(),
+						);
+						let _ = socket.write_all(resp.as_bytes()).await;
+					});
+				}
+			});
+
+			Self {
+				url: format!("http://{addr}"),
+				broadcasts,
+				statuses,
+				handle,
+			}
+		}
+
+		fn broadcasts(&self) -> usize {
+			self.broadcasts.load(Ordering::SeqCst)
+		}
+
+		fn set_status(&self, txid: Txid, status: MockTxStatus) {
+			self.statuses.write().insert(txid, status);
+		}
+	}
+
+	fn dummy_child(parent: Txid) -> Transaction {
+		Transaction {
+			version: Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint::new(parent, 0),
+				script_sig: ScriptBuf::new(),
+				sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+				witness: Witness::new(),
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(1_000),
+				script_pubkey: ScriptBuf::new(),
+			}],
+		}
+	}
+
+	/// Regression test for passive exit progress:
+	/// querying progress with `progress_exits_without_broadcast` must never broadcast a local exit
+	/// package or CPFP — neither when the exit transaction itself is missing from mempool (synced
+	/// via `ExitTransactionManager::sync_without_broadcast`) nor when the exit transaction is in
+	/// mempool while its stored CPFP child is missing (progressed via `progress_exit_tx`).
+	/// Contrast with `progress_exits`, which actively rebroadcasts in both situations.
+	#[tokio::test]
+	async fn progress_exits_without_broadcast_never_broadcasts() {
+		let vtxo = VTXO_VECTORS.board_vtxo.clone();
+		let anchor_txid = vtxo.chain_anchor().txid;
+		let exit_txs: Vec<Transaction> = vtxo.transactions().map(|item| item.tx).collect();
+		assert_eq!(exit_txs.len(), 1);
+		let exit_txid = exit_txs[0].compute_txid();
+		let child_tx = dummy_child(exit_txid);
+		let child_txid = child_tx.compute_txid();
+
+		let mut statuses = HashMap::new();
+		statuses.insert(anchor_txid, MockTxStatus::Confirmed(900));
+		statuses.insert(exit_txid, MockTxStatus::NotFound);
+		statuses.insert(child_txid, MockTxStatus::NotFound);
+		let esplora = MockEsplora::start(statuses).await;
+
+		let chain = Arc::new(CachedChainSource::esplora_for_test(Network::Regtest, &esplora.url));
+		let (wallet, _conn) = Wallet::for_test_with_chain(
+			Network::Regtest, chain, Box::new(MemoryLockManager::new()),
+		).await;
+
+		// Seed the VTXO, its stored wallet CPFP child, and an active Processing exit.
+		wallet.inner.db.store_vtxos(&[(&vtxo, &VtxoState::Spendable)]).await.unwrap();
+		wallet.inner.db.store_exit_child_tx(
+			exit_txid, &child_tx, ExitTxOrigin::Wallet { confirmed_in: None },
+		).await.unwrap();
+		let wallet_vtxo = wallet.inner.db.get_wallet_vtxo(vtxo.id()).await.unwrap().unwrap();
+		let processing = ExitState::new_processing_from_transactions(
+			BlockHeight::new(950),
+			vec![ExitTx {
+				txid: exit_txid,
+				status: ExitTxStatus::AwaitingConfirmation {
+					child_txid,
+					origin: ExitTxOrigin::Wallet { confirmed_in: None },
+				},
+			}],
+		);
+		let stored = StoredExit {
+			vtxo_id: vtxo.id(),
+			state: processing,
+			history: vec![],
+			movement_id: None,
+		};
+		wallet.inner.db.store_exit_vtxo_entry(&stored).await.unwrap();
+		let exit_vtxo = ExitVtxo::from_entry(stored, &wallet_vtxo);
+		wallet.exit_mgr().inner.write().await.exit_vtxos.push(exit_vtxo);
+
+		// Case 1: exit tx is NotFound on chain, stored CPFP exists -> passive progress must not broadcast.
+		let res = wallet.exit_mgr().progress_exits_without_broadcast(&wallet).await.unwrap();
+		assert!(res.is_some());
+		assert_eq!(esplora.broadcasts(), 0, "passive progress must not broadcast missing exit package");
+		assert!(
+			wallet.inner.db.get_exit_child_tx(exit_txid).await.unwrap().is_some(),
+			"passive progress must preserve the stored child tx",
+		);
+
+		// Case 2: exit tx is in Mempool, stored CPFP is NotFound -> passive progress must not rebroadcast CPFP.
+		esplora.set_status(exit_txid, MockTxStatus::Mempool);
+		wallet.inner.chain.clear_statuses();
+		let res = wallet.exit_mgr().progress_exits_without_broadcast(&wallet).await.unwrap();
+		assert!(res.is_some());
+		assert_eq!(esplora.broadcasts(), 0, "passive progress must not rebroadcast missing CPFP");
+
+		// Control 1 (Case 2 state): active `progress_exits` rebroadcasts missing CPFP via `states.rs`.
+		wallet.inner.chain.clear_statuses();
+		let res = wallet.exit_mgr().progress_exits(&wallet).await.unwrap();
+		assert!(res.is_some());
+		let after_cpfp_control = esplora.broadcasts();
+		assert!(
+			after_cpfp_control >= 1,
+			"active progress_exits must broadcast missing CPFP package",
+		);
+
+		// Control 2 (Case 1 state): active `progress_exits` rebroadcasts missing exit package via `transaction_manager.rs`.
+		esplora.set_status(exit_txid, MockTxStatus::NotFound);
+		wallet.inner.chain.clear_statuses();
+		let res = wallet.exit_mgr().progress_exits(&wallet).await.unwrap();
+		assert!(res.is_some());
+		assert!(
+			esplora.broadcasts() > after_cpfp_control,
+			"active progress_exits must broadcast missing exit package during sync",
+		);
 	}
 }

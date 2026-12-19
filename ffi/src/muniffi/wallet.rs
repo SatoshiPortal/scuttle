@@ -11,14 +11,22 @@ use crate::muniffi::db::{open_sqlite_db, resolve_datadir};
 use crate::muniffi::onchain::OnchainWallet;
 use crate::muniffi::runtime::run_async;
 
-/// Optional arguments for [`Wallet::open`], mirroring [`bark::OpenWalletArgs`].
+/// Arguments for [`Wallet::open`], mirroring [`bark::OpenWalletArgs`].
 ///
-/// Every field has a default, so callers only set what they need.
+/// `datadir` and `onchain` have no default. The other fields have one, except
+/// in Go, where a `bool` field that is not set is `false`.
 #[derive(uniffi::Record)]
 pub struct WalletOpenArgs {
 	/// Whether to run the background daemon
 	///
-	/// When disabled, you must manually call `Wallet::sync` to sync the wallet.
+	/// The daemon syncs the wallet, refreshes VTXOs that are close to expiry
+	/// as the config's `auto_refresh_strategy` says, and progresses emergency
+	/// exits. When disabled, nothing does this in the background. Call `sync`
+	/// regularly: it keeps a refresh scheduled with the Ark server for each
+	/// VTXO, which runs before the VTXO expires. Call `maintenance` to refresh
+	/// VTXOs that are close to expiry, and call `progress_exits` while an
+	/// emergency exit is in progress. Call `OnchainWallet::sync` before
+	/// `progress_exits`.
 	///
 	/// Default: true
 	#[uniffi(default = true)]
@@ -673,12 +681,22 @@ impl Wallet {
 	// Refresh
 	// ------------------------------------------------------------------------
 
-	pub async fn refresh_vtxos(&self, vtxo_ids: Vec<String>) -> Result<Option<String>, Error> {
+	/// Refresh the given VTXOs in the next round and wait until the round
+	/// ends. Returns the status of the round, or `None` when nothing was
+	/// refreshed. A round that fails or is canceled returns an error.
+	pub async fn refresh_vtxos(
+		&self,
+		vtxo_ids: Vec<String>,
+	) -> Result<Option<types::RoundStatus>, Error> {
 		let core = self.core.clone();
 		run_async(async move { core.refresh_vtxos(vtxo_ids).await }).await
 	}
 
-	pub async fn maintenance_refresh(&self) -> Result<Option<String>, Error> {
+	/// Refresh the VTXOs that need it, as the config's `auto_refresh_strategy`
+	/// says. Returns the refresh it made, or `None` when nothing was
+	/// refreshed. A self-signed round that fails or is canceled returns an
+	/// error.
+	pub async fn maintenance_refresh(&self) -> Result<Option<types::MaintenanceRefresh>, Error> {
 		let core = self.core.clone();
 		run_async(async move { core.maintenance_refresh().await }).await
 	}
@@ -836,10 +854,11 @@ impl Wallet {
 		run_async(async move { core.board_all(expiry_height).await }).await
 	}
 
-	/// Derive a fresh key and return the address to fund a board with from
-	/// elsewhere, e.g. as a payjoin receiver. Persist the returned info and
-	/// pass it to `board_psbt` with the funding PSBT. See `board_amount` for
-	/// `expiry_height`.
+	/// Derive a fresh key, open a board cosign session with the server and
+	/// return the address to fund a board with from elsewhere, e.g. as a
+	/// payjoin receiver. Pass the returned info to `board_psbt` with the
+	/// funding PSBT, before anyone broadcasts the funding transaction. See
+	/// `board_amount` for `expiry_height`.
 	#[uniffi::method(default(expiry_height = None))]
 	pub async fn board_funding_address(
 		&self,
@@ -873,9 +892,12 @@ impl Wallet {
 	///
 	/// A finalized PSBT is broadcast by bark; an unfinalized one leaves the
 	/// broadcast to another party and bark waits for the transaction to
-	/// appear. The board commits to the PSBT's txid, so if the other party
-	/// changes the transaction, call this again with the new PSBT and the
-	/// same `funding`.
+	/// appear. Nobody may broadcast the funding transaction before this
+	/// returns.
+	///
+	/// The board commits to the PSBT's txid, and the server accepts one
+	/// cosign request per board cosign session. For a changed funding
+	/// transaction, make a new funding address and PSBT.
 	///
 	/// Fails once `funding` is too close to its expiry height; make a new
 	/// funding address then.
@@ -927,6 +949,9 @@ impl Wallet {
 		run_async(async move { core.sync_exits().await }).await
 	}
 
+	/// Progress the emergency exits. Pays the CPFP fees from the onchain wallet.
+	///
+	/// When `run_daemon` is false, call `OnchainWallet::sync` first.
 	pub async fn progress_exits(
 		&self,
 		fee_rate_sat_per_vb: Option<u64>,
@@ -1387,6 +1412,8 @@ impl Wallet {
 		run_async(async move { core.wake_daemon() }).await
 	}
 
+	/// Stop the background daemon. This does not wait for it to finish: use
+	/// `stop_daemon_wait` for that.
 	pub async fn stop_daemon(&self) -> Result<(), Error> {
 		self.core.stop_daemon();
 		Ok(())
@@ -1394,6 +1421,11 @@ impl Wallet {
 
 	/// Stop the background daemon and wait until it has finished, e.g. before
 	/// deleting the wallet's datadir. No-op when no daemon is running.
+	///
+	/// Call this, then release the wallet, before you open the same datadir
+	/// again. Releasing the wallet stops its daemon but does not wait for it,
+	/// and the datadir stays locked until the daemon has finished. An open in
+	/// that time fails with "another process is already using datadir".
 	///
 	/// A call made while another one waits waits for that stop to finish. A
 	/// start made while a call waits goes ahead, so callers that need the

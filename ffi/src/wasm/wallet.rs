@@ -17,9 +17,9 @@ use crate::types::{
 	BoardFundingInfo, DebugInfo, EmergencyExitFeeEstimate, ExitCancelResult,
 	ExitClaimTransaction, ExitProgressStatus, ExitTransactionStatus, ExitVtxo, FeeEstimate,
 	ImportVtxoArgs, LightningInvoice, LightningReceive, LightningSend, LightningSendStatus,
-	Movement, Network, OffboardResult, PaymentMethod, PaymentRequest, PaymentResult,
-	PendingBoard, PresignedExits, RecoveryReport, RecoveryStatus, RemainingExitTransactions,
-	RoundState, Vtxo, VtxoLockHolder, WalletProperties,
+	MaintenanceRefresh, Movement, Network, OffboardResult, PaymentMethod, PaymentRequest,
+	PaymentResult, PendingBoard, PresignedExits, RecoveryReport, RecoveryStatus,
+	RemainingExitTransactions, RoundState, RoundStatus, Vtxo, VtxoLockHolder, WalletProperties,
 };
 use crate::wasm::db::indexed_db_client;
 use crate::wasm::{amount_sats_from_js, fee_rate_sat_per_vb_from_js};
@@ -253,7 +253,14 @@ pub struct TryClaimAllLightningReceivesArgs {
 pub struct OpenWalletArgs {
 	/// Whether to run the background daemon
 	///
-	/// When disabled, you must manually call `Wallet::sync` to sync the wallet.
+	/// The daemon syncs the wallet, refreshes VTXOs that are close to expiry
+	/// as the config's `autoRefreshStrategy` says, and progresses emergency
+	/// exits. When disabled, nothing does this in the background. Call `sync`
+	/// regularly: it keeps a refresh scheduled with the Ark server for each
+	/// VTXO, which runs before the VTXO expires. Call `maintenance` to refresh
+	/// VTXOs that are close to expiry, and call `progressExits` while an
+	/// emergency exit is in progress. Call `OnchainWallet.sync` before
+	/// `progressExits`.
 	///
 	/// Default: true
 	#[tsify(optional)]
@@ -842,14 +849,24 @@ impl Wallet {
 
 	// -- Refresh --------------------------------------------------------------
 
+	/// Refresh the given VTXOs in the next round and wait until the round
+	/// ends. Returns the status of the round, or `undefined` when nothing was
+	/// refreshed. A round that fails or is canceled returns an error.
 	#[wasm_bindgen(js_name = refreshVtxos)]
-	pub async fn refresh_vtxos(&self, vtxoIds: Vec<String>) -> Result<Option<String>, JsError> {
-		Ok(self.core.refresh_vtxos(vtxoIds).await?)
+	pub async fn refresh_vtxos(
+		&self,
+		vtxoIds: Vec<String>,
+	) -> Result<Option<Ts<RoundStatus>>, JsError> {
+		Ok(self.core.refresh_vtxos(vtxoIds).await?.map(|v| v.into_ts()).transpose()?)
 	}
 
+	/// Refresh the VTXOs that need it, as the config's `autoRefreshStrategy`
+	/// says. Returns the refresh it made, or `undefined` when nothing was
+	/// refreshed. A self-signed round that fails or is canceled returns an
+	/// error.
 	#[wasm_bindgen(js_name = maintenanceRefresh)]
-	pub async fn maintenance_refresh(&self) -> Result<Option<String>, JsError> {
-		Ok(self.core.maintenance_refresh().await?)
+	pub async fn maintenance_refresh(&self) -> Result<Option<Ts<MaintenanceRefresh>>, JsError> {
+		Ok(self.core.maintenance_refresh().await?.map(|v| v.into_ts()).transpose()?)
 	}
 
 	#[wasm_bindgen(js_name = refreshVtxosDelegated)]
@@ -992,10 +1009,11 @@ impl Wallet {
 		Ok(self.core.board_all(expiryHeight).await?.into_ts()?)
 	}
 
-	/// Derive a fresh key and return the address to fund a board with from
-	/// elsewhere, e.g. as a payjoin receiver. Persist the returned info and
-	/// pass it to `boardPsbt` with the funding PSBT. See `boardAmount` for
-	/// `expiryHeight`.
+	/// Derive a fresh key, open a board cosign session with the server and
+	/// return the address to fund a board with from elsewhere, e.g. as a
+	/// payjoin receiver. Pass the returned info to `boardPsbt` with the
+	/// funding PSBT, before anyone broadcasts the funding transaction. See
+	/// `boardAmount` for `expiryHeight`.
 	#[wasm_bindgen(js_name = boardFundingAddress)]
 	pub async fn board_funding_address(
 		&self,
@@ -1028,9 +1046,12 @@ impl Wallet {
 	///
 	/// A finalized PSBT is broadcast by bark; an unfinalized one leaves the
 	/// broadcast to another party and bark waits for the transaction to
-	/// appear. The board commits to the PSBT's txid, so if the other party
-	/// changes the transaction, call this again with the new PSBT and the
-	/// same `funding`.
+	/// appear. Nobody may broadcast the funding transaction before this
+	/// returns.
+	///
+	/// The board commits to the PSBT's txid, and the server accepts one
+	/// cosign request per board cosign session. For a changed funding
+	/// transaction, make a new funding address and PSBT.
 	///
 	/// Fails once `funding` is too close to its expiry height; make a new
 	/// funding address then.
@@ -1095,6 +1116,9 @@ impl Wallet {
 		Ok(self.core.sync_exits().await?)
 	}
 
+	/// Progress the emergency exits. Pays the CPFP fees from the onchain wallet.
+	///
+	/// When `runDaemon` is false, call `OnchainWallet.sync` first.
 	#[wasm_bindgen(js_name = progressExits)]
 	pub async fn progress_exits(
 		&self,

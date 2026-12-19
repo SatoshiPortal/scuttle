@@ -23,6 +23,7 @@ use server_rpc::{protos, StatusExt};
 
 use ark_testing::{btc, sat, secs, TestContext};
 use ark_testing::constants::ROUND_CONFIRMATIONS;
+use ark_testing::context::ToArkUrl;
 use ark_testing::daemon::captaind::{self, ArkClient, Captaind};
 use ark_testing::util::{FutureExt, poll_interval};
 use ark_testing::refresh_schedule::{assert_scheduled_since, refresh_generation};
@@ -187,6 +188,7 @@ async fn manual_maintenance_refresh_drops_server_rejected_vtxo() {
 
 	// Age both vtxos so they are due for refresh.
 	ctx.generate_blocks(srv.config().vtxo_lifetime.to_u32()).await;
+	wallet.chain().invalidate_caches().await;
 
 	// `maintenance_refresh` blocks until the round it joins finishes, so trigger a round
 	// alongside it (after a short delay so it subscribes first). It should submit
@@ -207,6 +209,8 @@ async fn manual_maintenance_refresh_drops_server_rejected_vtxo() {
 	// wait for the output to actually appear — `good` disappearing alone is too early, the
 	// round tx may not have confirmed yet.
 	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+	wallet.chain().invalidate_caches().await;
+
 	let mut refreshed = false;
 	for _ in 0..30 {
 		wallet.sync().await;
@@ -217,6 +221,8 @@ async fn manual_maintenance_refresh_drops_server_rejected_vtxo() {
 			break;
 		}
 		ctx.generate_blocks(1).await;
+		wallet.chain().invalidate_caches().await;
+
 		tokio::time::sleep(Duration::from_millis(200)).await;
 	}
 
@@ -530,7 +536,7 @@ async fn scheduled_delegated_refresh_refuses_unexitable_replacements() {
 
 	// Let the server perform the round while the wallet is not looking.
 	ctx.generate_blocks(1).await;
-	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
+	let mut log_round_finished = srv.subscribe_round_broadcast();
 	srv.trigger_round().await;
 	log_round_finished.recv().wait(Duration::from_secs(60)).await
 		.expect("round at the scheduled height should include the refresh");
@@ -547,6 +553,8 @@ async fn scheduled_delegated_refresh_refuses_unexitable_replacements() {
 	// [delegated_refresh_completes_with_expired_inputs].
 	let tip = srv.bitcoind().get_block_count().await as u32;
 	ctx.generate_blocks(input_expiry.to_u32() - 1 - tip).await;
+	wallet.chain().invalidate_caches().await;
+
 	let tip = srv.bitcoind().get_block_count().await as u32;
 	assert!(input_expiry.to_u32() > tip,
 		"the input must still be unexpired for the exit margin check to apply, \
@@ -622,11 +630,12 @@ async fn delegated_refresh_rechecks_exit_room_after_failed_forfeit_nonces() {
 		.to_byte_array().to_vec();
 	drop(round);
 
-	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
+	let mut log_round_finished = srv.subscribe_round_broadcast();
 	srv.trigger_round().await;
 	log_round_finished.recv().wait(Duration::from_secs(60)).await
 		.expect("round should include the delegated refresh");
 	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+	wallet.chain().invalidate_caches().await;
 
 	// The replacements still leave room for an exit here, so this sync gets
 	// as far as asking for the forfeit nonces.
@@ -637,6 +646,8 @@ async fn delegated_refresh_rechecks_exit_room_after_failed_forfeit_nonces() {
 	// replacements no longer leave room for an exit.
 	let tip = srv.bitcoind().get_block_count().await as u32;
 	ctx.generate_blocks(input_expiry.to_u32() - 1 - tip).await;
+	wallet.chain().invalidate_caches().await;
+
 	proxy.armed.store(false, Ordering::SeqCst);
 	wallet.sync_pending_rounds().await.expect("sync pending rounds");
 
@@ -688,7 +699,7 @@ async fn delegated_refresh_completes_with_expired_inputs() {
 		.to_byte_array().to_vec();
 
 	// Let the server perform the round while the wallet is not looking.
-	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
+	let mut log_round_finished = srv.subscribe_round_broadcast();
 	srv.trigger_round().await;
 	log_round_finished.recv().wait(Duration::from_secs(60)).await
 		.expect("round should include the delegated refresh");
@@ -697,6 +708,8 @@ async fn delegated_refresh_completes_with_expired_inputs() {
 	// pass their expiry height. The input was created before the round, so
 	// clearing the replacements' expiry clears the input's too.
 	ctx.generate_blocks(ROUND_CONFIRMATIONS + VTXO_LIFETIME as u32).await;
+	wallet.chain().invalidate_caches().await;
+
 	let tip = srv.bitcoind().get_block_count().await as u32;
 	assert!(input_expiry.to_u32() <= tip,
 		"the input should be expired by now, expires at {input_expiry} (tip {tip})",
@@ -810,11 +823,12 @@ async fn delegated_refresh_keeps_forfeited_round_when_server_withholds_preimage(
 	let round_id = round.id();
 	drop(round);
 
-	let mut log_round_finished = srv.subscribe_log::<RoundFinished>();
+	let mut log_round_finished = srv.subscribe_round_broadcast();
 	srv.trigger_round().await;
 	log_round_finished.recv().wait(Duration::from_secs(60)).await
 		.expect("round should include the delegated refresh");
 	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+	wallet.chain().invalidate_caches().await;
 
 	proxy.armed.store(true, Ordering::SeqCst);
 
@@ -903,6 +917,8 @@ async fn maintenance_refresh_delegated_errors_when_all_inputs_unspendable() {
 
 	// Age both vtxos so they are due for refresh, then poison the whole batch.
 	ctx.generate_blocks(srv.config().vtxo_lifetime.to_u32()).await;
+	wallet.chain().invalidate_caches().await;
+
 	*bad.lock().unwrap() = Some(vtxos.iter().map(|v| v.id()).collect());
 
 	// The batch is submitted, every input is rejected and excluded, and the loop
@@ -927,6 +943,8 @@ async fn maintenance_refresh_delegated_drops_server_rejected_vtxo() {
 	).await;
 
 	ctx.generate_blocks(srv.config().vtxo_lifetime.to_u32()).await;
+	wallet.chain().invalidate_caches().await;
+
 	let res = wallet.maintenance_refresh().await
 		.expect("delegated maintenance should schedule a refresh, dropping the rejected input");
 	assert!(matches!(res, Some(MaintenanceRefresh::Delegated(_))), "{res:?}");
@@ -935,6 +953,8 @@ async fn maintenance_refresh_delegated_drops_server_rejected_vtxo() {
 	// Confirm the round and sync until the refresh settles: `good` is forfeited and replaced
 	// by the round output (back to two spendable vtxos), while `bad` is left untouched.
 	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+	wallet.chain().invalidate_caches().await;
+
 	let mut refreshed = false;
 	for _ in 0..100 {
 		wallet.sync().await;
@@ -945,6 +965,8 @@ async fn maintenance_refresh_delegated_drops_server_rejected_vtxo() {
 			break;
 		}
 		ctx.generate_blocks(1).await;
+		wallet.chain().invalidate_caches().await;
+
 		tokio::time::sleep(Duration::from_millis(200)).await;
 	}
 
@@ -988,11 +1010,10 @@ async fn delegated_round_locks_inputs_once_issued() {
 		"an unissued participation holds no inputs",
 	);
 
-	let mut log_finished = srv.subscribe_log::<RoundFinished>();
+	let mut log_finished = srv.subscribe_round_broadcast();
 	srv.trigger_round().await;
-	let finished = log_finished.recv().wait(Duration::from_secs(30)).await
+	log_finished.recv().wait(Duration::from_secs(30)).await
 		.expect("the round must finish");
-	ctx.await_transaction(finished.txid).await;
 	wallet.chain().invalidate_caches().await;
 	wallet.sync().await;
 
@@ -1396,4 +1417,169 @@ async fn delegated_participation_is_redelegated_when_input_consumed() {
 		.expect("the re-delegated refresh should execute in the round");
 	assert_eq!(finished.nb_input_vtxos, 1,
 		"exactly the re-delegated input should have been forfeited");
+}
+
+/// A wallet that does not get the Finished event of an interactive round asks
+/// the Ark server for the status of its participation on an event of a later
+/// round.
+///
+/// - `unfinished` sends no cosign signatures, so the Ark server does not finish
+///   the first round and the round fails.
+/// - `missed` sees no event after it sent its signatures in the second round.
+///   It gets its new VTXOs from the Ark server.
+/// - `lost` gets an error as response to its signatures in the second round.
+///   It completes the refresh on the Finished event.
+#[tokio::test]
+async fn interactive_round_without_finished_event() {
+	/// Forwards the cosign signatures, then answers with an error.
+	#[derive(Clone)]
+	struct LoseSignatureResponse;
+
+	#[async_trait::async_trait]
+	impl captaind::proxy::ArkRpcProxy for LoseSignatureResponse {
+		async fn provide_vtxo_signatures(
+			&self, upstream: &mut ArkClient, req: protos::VtxoSignaturesRequest,
+		) -> Result<protos::Empty, tonic::Status> {
+			upstream.provide_vtxo_signatures(req).await?;
+			Err(tonic::Status::unavailable("connection lost"))
+		}
+	}
+
+	/// A wallet that registered a refresh of its only VTXO for the next round.
+	///
+	/// The wallet futures are boxed to keep them out of the test frame.
+	struct RoundWallet {
+		name: &'static str,
+		wallet: bark::Wallet,
+		input: VtxoId,
+	}
+
+	impl RoundWallet {
+		async fn new<'a>(ctx: &'a TestContext, name: &'static str, srv: &'a dyn ToArkUrl) -> Self {
+			Box::pin(async move {
+				let wallet = ctx.bark_sdk(name, srv)
+					.cfg(|c| c.daemon.manual_sync = true)
+					.boarded(sat(800_000))
+					.create().await;
+				let [vtxo] = wallet.spendable_vtxos().await.unwrap().try_into().unwrap();
+				let input = vtxo.id();
+				let participation = wallet.build_refresh_participation(vec![input]).await
+					.unwrap().unwrap();
+				wallet.join_next_round(participation, Some(RoundMovement::Refresh)).await.unwrap();
+				RoundWallet { name, wallet, input }
+			}).await
+		}
+
+		async fn process(&self, event: &RoundEvent) {
+			Box::pin(self.wallet.progress_pending_rounds(Some(event))).await.unwrap();
+		}
+
+		async fn input_state(&self) -> VtxoState {
+			self.wallet.get_vtxo_by_id(self.input).await.unwrap().state
+		}
+
+		async fn round_pending(&self) -> bool {
+			!interactive_round_states(&self.wallet).await.is_empty()
+		}
+
+		async fn refresh_status(&self) -> Vec<MovementStatus> {
+			self.wallet.history().await.unwrap().into_iter()
+				.filter(|m| m.subsystem.name == "bark.round" && m.input_vtxos.contains(&self.input))
+				.map(|m| m.status)
+				.collect()
+		}
+
+		async fn assert_input_locked(&self) {
+			let state = self.input_state().await;
+			assert!(matches!(state, VtxoState::Locked { .. }), "{}: {:?}", self.name, state);
+		}
+	}
+
+	async fn next_event(events: &mut tonic::Streaming<protos::RoundEvent>) -> RoundEvent {
+		let event = events.next().wait(secs(30)).await.unwrap().unwrap();
+		RoundEvent::try_from(event).unwrap()
+	}
+
+	let ctx = TestContext::new("bark_sdk/interactive_round_without_finished_event").await;
+	let srv = ctx.captaind("server").cfg(|cfg| {
+		cfg.round_interval = Duration::from_secs(3600);
+		// The Ark server then gives the status of a participation only to the
+		// mailbox of the participation.
+		cfg.round_status_attestation_required = true;
+	}).funded(btc(10)).create().await;
+	let lose_response = srv.start_proxy_no_mailbox(LoseSignatureResponse).await;
+
+	let unfinished = RoundWallet::new(&ctx, "unfinished", &srv).await;
+	let missed = RoundWallet::new(&ctx, "missed", &srv).await;
+	let lost = RoundWallet::new(&ctx, "lost", &lose_response).await;
+
+	let mut rpc = srv.get_public_rpc().await;
+	let mut events = rpc.subscribe_rounds(protos::Empty {}).await.unwrap().into_inner();
+
+	// First round: only `unfinished` takes part and withholds its signatures.
+	srv.trigger_round().await;
+	let first_round = loop {
+		let event = next_event(&mut events).await;
+		if let RoundEvent::Attempt(a) = &event {
+			unfinished.process(&event).await;
+			break a.round_seq;
+		}
+	};
+
+	// The Ark server abandons the first round and starts the second one at once.
+	let second_round = loop {
+		let event = next_event(&mut events).await;
+		if let RoundEvent::Attempt(a) = &event && a.round_seq > first_round {
+			unfinished.assert_input_locked().await;
+			unfinished.process(&event).await;
+			missed.process(&event).await;
+			lost.process(&event).await;
+			break a.round_seq;
+		}
+	};
+
+	// The Ark server has no participation of `unfinished`.
+	assert_eq!(unfinished.input_state().await, VtxoState::Spendable);
+	assert!(!unfinished.round_pending().await);
+	assert_eq!(unfinished.refresh_status().await, vec![MovementStatus::Failed]);
+
+	let funding_txid = loop {
+		let event = next_event(&mut events).await;
+		lost.process(&event).await;
+		match &event {
+			RoundEvent::VtxoProposal(_) => missed.process(&event).await,
+			RoundEvent::Finished(f) => break f.signed_round_tx.compute_txid(),
+			_ => {},
+		}
+	};
+	lost.assert_input_locked().await;
+
+	// `missed` sees the next event only in the third round.
+	srv.trigger_round().await;
+	loop {
+		let event = next_event(&mut events).await;
+		if event.round_seq() > second_round {
+			missed.process(&event).await;
+			break;
+		}
+	}
+	missed.assert_input_locked().await;
+
+	ctx.await_transaction(funding_txid).await;
+	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+	for w in [&missed, &lost] {
+		for _ in 0..30 {
+			w.wallet.chain().invalidate_caches().await;
+			Box::pin(w.wallet.sync()).await;
+			if !w.round_pending().await {
+				break;
+			}
+			tokio::time::sleep(poll_interval()).await;
+		}
+		assert!(!w.round_pending().await, "{}", w.name);
+		assert_eq!(w.input_state().await, VtxoState::Spent, "{}", w.name);
+		let [new] = w.wallet.spendable_vtxos().await.unwrap().try_into().unwrap();
+		assert_ne!(new.id(), w.input, "{}", w.name);
+		assert_eq!(w.refresh_status().await, vec![MovementStatus::Successful], "{}", w.name);
+	}
 }

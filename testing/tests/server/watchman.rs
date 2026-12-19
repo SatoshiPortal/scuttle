@@ -22,7 +22,7 @@ use bitcoin_ext::rpc::{BitcoinRpcClient, BitcoinRpcExt};
 use server::database::Db;
 use server::vtxopool::VtxoTarget;
 use server_log::{
-	BroadcastingDependentTx, ClaimBroadcast, ClaimBroadcastFailure, ClaimChunkBroadcastFailure, RoundFinished,
+	BroadcastingDependentTx, ClaimBroadcast, ClaimBroadcastFailure, ClaimChunkBroadcastFailure,
 	ProgressBroadcast, ProgressCpfpFailure, FrontierReindexComplete, FrontierRepairedSpend,
 	GenesisTxConfirmed, UnilateralExitClaimed, OnchainExitDetected,
 };
@@ -136,7 +136,7 @@ async fn watchman_sweeps_boards() {
 	assert_eq!(kept.expiry_height(), expiry);
 
 	// One vtxo moves into a round. Its board utxo stays onchain until it expires.
-	let mut finished = srv.subscribe_log::<RoundFinished>();
+	let mut finished = srv.subscribe_round_broadcast();
 	wallet.refresh_vtxos_delegated([refreshed.id()]).await.unwrap();
 	srv.trigger_round().await;
 	finished.recv().await.unwrap();
@@ -659,6 +659,72 @@ async fn watchman_reindexes_frontier() {
 	println!("Post-reindex sweep: {:#?}", msg);
 	assert_eq!(3, msg.vtxo_ids.len());
 	assert_eq!(450_000, msg.total_input_value.to_sat());
+}
+
+#[tokio::test]
+async fn watchmand_rpc_wallet_shows_watchman_wallet() {
+	let ctx = TestContext::new("server/watchmand_rpc_wallet_shows_watchman_wallet").await;
+	let srv = ctx.captaind("server").watchmand().create().await;
+	let wm = srv.watchmand();
+
+	let wallet = watchmand_rpc_wallet(wm).await;
+	assert!(wallet.get("rounds").is_none(), "the rounds wallet is captaind's: {}", wallet);
+	let before = wallet["watchman"]["total_balance"].as_u64().unwrap();
+	let address = wallet["watchman"]["address"].as_str().unwrap()
+		.parse::<Address<_>>().unwrap().assume_checked();
+
+	// Funds sent to the address it prints arrive in the wallet.
+	let txid = ctx.bitcoind().fund_addr(&address, sat(123_456)).await;
+	let height = ctx.generate_blocks(1).await;
+	wm.wait_for_sync_height(height).await;
+
+	let wallet = watchmand_rpc_wallet(wm).await;
+	assert_eq!(Some(before + 123_456), wallet["watchman"]["total_balance"].as_u64());
+	let utxos = wallet["watchman"]["confirmed_utxos"].as_array().unwrap();
+	assert!(utxos.iter().any(|u| u.as_str().unwrap().starts_with(&txid.to_string())),
+		"funding tx {} not in {:?}", txid, utxos,
+	);
+}
+
+/// Nothing is persisted between these calls, and after a restart the wallet only
+/// scans 25 addresses past the last persisted one.
+#[tokio::test]
+async fn watchmand_wallet_status_address_survives_restart() {
+	let ctx = TestContext::new("server/watchmand_wallet_status_address_survives_restart").await;
+	let srv = ctx.captaind("server").watchmand().create().await;
+	let wm = srv.watchmand();
+
+	// Every block persists the wallet, so start from a synced one.
+	let height = ctx.generate_blocks(1).await;
+	wm.wait_for_sync_height(height).await;
+
+	let mut wallet = watchmand_rpc_wallet(wm).await;
+	for _ in 0..30 {
+		wallet = watchmand_rpc_wallet(wm).await;
+	}
+	let before = wallet["watchman"]["total_balance"].as_u64().unwrap();
+	let address = wallet["watchman"]["address"].as_str().unwrap()
+		.parse::<Address<_>>().unwrap().assume_checked();
+
+	wm.stop().await.unwrap();
+	wm.start().await.unwrap();
+
+	ctx.bitcoind().fund_addr(&address, sat(123_456)).await;
+	let height = ctx.generate_blocks(1).await;
+	wm.wait_for_sync_height(height).await;
+
+	let wallet = watchmand_rpc_wallet(wm).await;
+	assert_eq!(Some(before + 123_456), wallet["watchman"]["total_balance"].as_u64());
+}
+
+/// The output of `watchmand rpc wallet`.
+async fn watchmand_rpc_wallet(wm: &Watchmand) -> serde_json::Value {
+	let output = wm.get_custom_command(&["rpc", "wallet"]).await.unwrap()
+		.output().await.expect("failed to run watchmand rpc");
+	assert!(output.status.success(), "watchmand rpc failed: {}",
+		String::from_utf8_lossy(&output.stderr),
+	);
+	serde_json::from_slice(&output.stdout).expect("invalid json output")
 }
 
 /// An address to mine to on a bitcoind without a wallet.

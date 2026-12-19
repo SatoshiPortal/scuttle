@@ -496,6 +496,52 @@ impl rpc::server::ArkService for Server {
 		Ok(tonic::Response::new(response.into()))
 	}
 
+	// htlc contracts
+
+	#[tracing::instrument(skip(self, req))]
+	async fn request_htlc_claim_cosign(
+		&self,
+		req: tonic::Request<protos::HtlcClaimCosignRequest>,
+	) -> Result<tonic::Response<protos::ArkoorPackageCosignResponse>, tonic::Status> {
+		let req = req.into_inner();
+		let destinations = self.arkoor_destinations(&req.parts)?;
+
+		let payment_preimage = Preimage::from_bytes(&req.payment_preimage)?;
+		let cosign_request = ArkoorPackageCosignRequest::try_from(req)
+			.context("Failed to parse request")?;
+
+		let response = self.cosign_htlc_claim(cosign_request, payment_preimage, &destinations)
+			.await.to_status()?;
+		Ok(tonic::Response::new(response.into()))
+	}
+
+	#[tracing::instrument(skip(self, req))]
+	async fn request_htlc_refund_cosign(
+		&self,
+		req: tonic::Request<protos::ArkoorPackageCosignRequest>,
+	) -> Result<tonic::Response<protos::ArkoorPackageCosignResponse>, tonic::Status> {
+		let req = req.into_inner();
+		let destinations = self.arkoor_destinations(&req.parts)?;
+		let cosign_request = ArkoorPackageCosignRequest::try_from(req)
+			.context("Failed to parse request")?;
+
+		let response = self.cosign_htlc_refund(cosign_request, &destinations).await.to_status()?;
+		Ok(tonic::Response::new(response.into()))
+	}
+
+	#[tracing::instrument(skip(self, req))]
+	async fn check_htlc_settlement(
+		&self,
+		req: tonic::Request<protos::CheckHtlcSettlementRequest>,
+	) -> Result<tonic::Response<protos::CheckHtlcSettlementResponse>, tonic::Status> {
+		let payment_hash = PaymentHash::from_bytes(req.into_inner().payment_hash)?;
+
+		let preimage = self.htlc_settler.is_settled(payment_hash).await.to_status()?;
+		Ok(tonic::Response::new(protos::CheckHtlcSettlementResponse {
+			payment_preimage: preimage.map(|p| p.to_vec()),
+		}))
+	}
+
 	// lightning
 
 	#[tracing::instrument(skip(self, req))]
@@ -853,11 +899,16 @@ impl rpc::server::ArkService for Server {
 			macros::badarg!("interactive round participations need an unblinded mailbox id");
 		}
 		let mut vtxo_requests = Vec::with_capacity(req.vtxo_requests.len());
-		for r in req.vtxo_requests.clone() {
-			// Make sure users provided right number of nonces.
-			if r.public_nonces.len() != self.config.nb_round_nonces {
-				macros::badarg!("need exactly {} public nonces", self.config.nb_round_nonces);
+		for mut r in req.vtxo_requests.clone() {
+			// Clients read nb_round_nonces once at startup. After we lower it,
+			// running clients send too many. Nonces are picked by tree level, so
+			// the first nb_round_nonces cover every level of our tree.
+			if r.public_nonces.len() < self.config.nb_round_nonces {
+				macros::badarg!("need at least {} public nonces, got {}",
+					self.config.nb_round_nonces, r.public_nonces.len(),
+				);
 			}
+			r.public_nonces.truncate(self.config.nb_round_nonces);
 			vtxo_requests.push(r.try_into().badarg("invalid signed vtxo request")?);
 		}
 		if self.config.expiry_payouts {
@@ -868,6 +919,13 @@ impl rpc::server::ArkService for Server {
 		#[allow(deprecated)]
 		if !req.offboard_requests.is_empty() {
 			return Err(tonic::Status::unimplemented("offboards in rounds are no longer supported"));
+		}
+
+		let unblinded_mailbox_id = req.unblinded_mailbox_id
+			.map(|b| MailboxIdentifier::deserialize(&b[..]))
+			.transpose().badarg("invalid unblinded mailbox id")?;
+		if let Some(mailbox_id) = unblinded_mailbox_id {
+			self.refuse_server_pubkey(mailbox_id.as_pubkey())?;
 		}
 
 		self.verify_round_input_attestations(challenge, &inputs, &vtxo_requests).await

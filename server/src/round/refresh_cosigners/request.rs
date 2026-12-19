@@ -4,8 +4,8 @@ use anyhow::{ensure, Result};
 use ark::bitcoin::hashes::Hash;
 use ark::musig::{self, AggregatedNonce};
 use ark::tree::{Tree, signed::UnsignedVtxoTree};
-use snot_protocol::crypto::Hex32;
-use snot_protocol::sighash::{CosignRequest, SigSpec, SighashType, Tweak};
+use scuttle_snot_protocol::crypto::Hex32;
+use scuttle_snot_protocol::sighash::{CosignRequest, SigSpec, SighashType, Tweak};
 
 pub fn signing_request(
 	tree: &UnsignedVtxoTree, nonces: &[AggregatedNonce],
@@ -73,7 +73,7 @@ mod tests {
 			musig::nonce_agg(&[&PublicNonce::from_byte_array(&bytes).unwrap()])
 		}).collect::<Vec<_>>();
 		let request = signing_request(&tree, &nonces).unwrap();
-		let signables = snot_protocol::sighash::compute(&request).unwrap();
+		let signables = scuttle_snot_protocol::sighash::compute(&request).unwrap();
 		assert_eq!(signables.len(), tree.internal_sighashes.len());
 		for (signable, bark_hash) in signables.iter().zip(&tree.internal_sighashes) {
 			assert_eq!(signable.sighash.0, bark_hash.to_byte_array());

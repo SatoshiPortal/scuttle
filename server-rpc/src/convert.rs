@@ -9,7 +9,7 @@ use bitcoin::{self, Amount, FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
 
 use ark::{musig, ProtocolEncoding, SignedVtxoRequest, Vtxo, VtxoId, VtxoPolicy, VtxoRequest};
 use ark::vtxo::policy::{check_block_delta, check_block_height};
-use ark::arkoor::{ArkoorCosignRequest, ArkoorCosignResponse, ArkoorDestination};
+use ark::arkoor::{ArkoorCosignRequest, ArkoorCosignResponse, ArkoorDestination, InputSpend};
 use ark::arkoor::package::{ArkoorPackageCosignRequest, ArkoorPackageCosignResponse};
 use ark::attestations::{
 	ArkoorCosignAttestation, DelegatedRoundParticipationAttestation, ForfeitNoncesAttestation, LightningReceiveAttestation, OffboardRequestAttestation, RoundAttemptAttestation, RoundParticipationStatusAttestation, VtxoStatusAttestation
@@ -22,6 +22,7 @@ use ark::lightning::{PaymentHash, Preimage};
 use ark::mailbox::BlindedMailboxIdentifier;
 use ark::offboard::OffboardRequest;
 use ark::rounds::{Challenge, RoundId};
+use ark::tree::Tree;
 use ark::tree::signed::{LeafVtxoCosignRequest, LeafVtxoCosignResponse, VtxoTreeSpec};
 use ark::vtxo::{Bare, Full, VtxoRef};
 
@@ -220,7 +221,7 @@ impl TryFrom<protos::ArkInfo> for ark::ArkInfo {
 			max_offboard_inputs: v.max_offboard_inputs as usize,
 			// Servers from before this field allowed a whole round.
 			max_round_participation_outputs: match v.max_round_participation_outputs {
-				0 => 4_usize.saturating_pow(v.nb_round_nonces),
+				0 => Tree::max_leaves_for_depth(v.nb_round_nonces as usize),
 				n => n as usize,
 			},
 			max_round_participation_inputs: (v.max_round_participation_inputs != 0)
@@ -664,6 +665,10 @@ impl<V: VtxoRef> From<ArkoorCosignRequest<V>> for protos::ArkoorCosignRequest {
 }
 
 // Deserialization of CosignRequest
+//
+// The wire format doesn't carry the input spend path: it is implied by the
+// RPC endpoint the request is sent to. Decoding defaults to the keyspend
+// path; the htlc claim/refund handlers override it.
 impl TryFrom<protos::ArkoorCosignRequest> for ArkoorCosignRequest<VtxoId> {
 	type Error = ConvertError;
 	fn try_from(v: protos::ArkoorCosignRequest) -> Result<Self, Self::Error> {
@@ -678,6 +683,7 @@ impl TryFrom<protos::ArkoorCosignRequest> for ArkoorCosignRequest<VtxoId> {
 				.map(|n| musig::PublicNonce::from_bytes(&n))
 				.collect::<Result<Vec<_>, _>>()?,
 			VtxoId::from_bytes(&v.input_vtxo_id)?,
+			InputSpend::Keyspend,
 			v.outputs.into_iter()
 				.map(|output| ArkoorDestination::try_from(output))
 				.collect::<Result<Vec<_>, _>>()?,
@@ -716,6 +722,19 @@ impl<'a> TryFrom<protos::LightningPayHtlcCosignRequest> for ArkoorPackageCosignR
 	type Error = ConvertError;
 
 	fn try_from(v: protos::LightningPayHtlcCosignRequest) -> Result<Self, Self::Error> {
+		if v.parts.len() > crate::MAX_NB_VTXO_IDS {
+			return Err("too many parts in cosign request".into());
+		}
+		Ok(Self {
+			requests: v.parts.into_iter().map(|p| p.try_into()).collect::<Result<Vec<_>, _>>()?,
+		})
+	}
+}
+
+impl<'a> TryFrom<protos::HtlcClaimCosignRequest> for ArkoorPackageCosignRequest<VtxoId> {
+	type Error = ConvertError;
+
+	fn try_from(v: protos::HtlcClaimCosignRequest) -> Result<Self, Self::Error> {
 		if v.parts.len() > crate::MAX_NB_VTXO_IDS {
 			return Err("too many parts in cosign request".into());
 		}

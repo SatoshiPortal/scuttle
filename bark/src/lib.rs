@@ -18,7 +18,7 @@
 //!
 //! [![Release](https://img.shields.io/gitlab/v/release/ark-bitcoin/bark?gitlab_url=https://gitlab.com&sort=semver&label=release)
 //! [![Project Status](https://img.shields.io/badge/status-active-brightgreen.svg)](https://gitlab.com/ark-bitcoin/bark)
-//! [![License](https://img.shields.io/badge/license-CC0--1.0-blue.svg)](https://gitlab.com/ark-bitcoin/bark/-/blob/master/LICENSE)
+//! [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://gitlab.com/ark-bitcoin/bark/-/blob/master/LICENSE)
 //! [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?logo=git)](https://gitlab.com/ark-bitcoin/bark/-/blob/master/CONTRIBUTING.md)
 //! [![Community](https://img.shields.io/badge/community-forum-blue?logo=discourse)](https://community.second.tech)
 //!
@@ -191,8 +191,8 @@
 //!
 //! ## Receiving coins
 //!
-//! For the time being we haven't implemented an Ark address type (yet). You
-//! can send funds directly to a public key.
+//! Bark receives Ark payments on an [ark::Address]. Call
+//! [Wallet::new_address] to generate one.
 //!
 //! If you are on signet and your Ark server is [https://ark.signet.2nd.dev](https://ark.signet.2nd.dev),
 //! you can request some sats from our [faucet](https://signet.2nd.dev).
@@ -454,6 +454,7 @@ mod arkoor;
 mod balance;
 mod board;
 mod config;
+mod htlc;
 mod daemon;
 mod expiry_payout;
 mod fees;
@@ -471,9 +472,6 @@ mod utils;
 
 pub use self::arkoor::{ArkoorCreateResult, ArkoorAddressError};
 pub use self::balance::{Balance, BalanceSummary};
-pub use self::payment_request::{
-	AvailablePaymentMethod, PaymentInitOutput, PaymentMethodParsingError, PaymentRequest,
-};
 pub use self::config::{
 	AutoRefreshStrategy, BarkNetwork, Config, DaemonConfig, DEFAULT_VTXO_KEY_GAP_LIMIT,
 	MAX_VTXO_KEY_GAP_LIMIT,
@@ -485,6 +483,9 @@ pub use self::import::{ImportVtxoArgs, ImportVtxoError};
 pub use self::notification::{WalletNotification, NotificationStream};
 pub use self::board::{BoardBuilder, BoardFundingSession};
 pub use self::offboard::OffboardResult;
+pub use self::payment_request::{
+	AvailablePaymentMethod, PaymentInitOutput, PaymentMethodParsingError, PaymentRequest,
+};
 pub use self::recovery::{MAX_RECOVERY_ATTEMPTS, RecoveryReport, RecoveryReportEntry, RecoveryStatus};
 pub use self::utils::url_with_default_https_scheme;
 pub use self::vtxo::WalletVtxo;
@@ -520,7 +521,7 @@ use server_rpc::{
 use server_rpc::protos::VtxoSpendState;
 use server_rpc::client::{ConnectError, CreateEndpointError};
 
-use crate::chain::{ChainSource, ChainSourceSpec};
+use crate::chain::{CachedChainSource, ChainSource, ChainSourceSpec};
 use crate::exit::{Exit, ExitError, PresignedExits, RemainingExitTransactions};
 use crate::lock_manager::LockManager;
 use crate::movement::{Movement, MovementId, PaymentMethod};
@@ -535,7 +536,7 @@ use crate::refresh::{MaintenanceRefresh, RefreshManager};
 use crate::round::{RoundFlowKind, RoundParticipation, RoundSecretNonces, RoundStatus};
 use crate::subsystem::RoundMovement;
 use crate::utils::rejected_vtxos_from_error;
-use crate::vtxo::{FilterVtxos, VtxoStateKind, VtxoValidationError};
+use crate::vtxo::{FilterVtxos, VtxoState, VtxoStateKind, VtxoValidationError};
 use crate::vtxo::selection::{must_refresh_height, InputSelection, SelectedFeeInfos};
 
 #[cfg(all(feature = "wasm-web", feature = "socks5-proxy"))]
@@ -919,7 +920,7 @@ impl Default for OpenWalletArgs {
 
 struct WalletInner {
 	/// The chain source the wallet is connected to
-	chain: Arc<ChainSource>,
+	chain: Arc<CachedChainSource>,
 
 	/// Exit subsystem handling unilateral exits and on-chain reconciliation outside Ark rounds.
 	exit: Exit,
@@ -1114,7 +1115,7 @@ impl Wallet {
 	}
 
 	/// Access the server's chain source
-	pub fn chain(&self) -> &Arc<ChainSource> {
+	pub fn chain(&self) -> &Arc<CachedChainSource> {
 		&self.inner.chain
 	}
 
@@ -1349,8 +1350,10 @@ impl Wallet {
 	/// Create a new wallet
 	///
 	/// This function simply initiates a new wallet; use [Wallet::open] to open
-	/// it afterwards. You can also call [Wallet::open] with `create_if_not_exists`
-	/// set to true to avoid having to call this function.
+	/// it afterwards. That open does not recover VTXOs from the mnemonic. To
+	/// restore a wallet, call [Wallet::open] with `create_if_not_exists` set to
+	/// true instead: it creates the wallet and, unless `skip_recovery` is set,
+	/// runs the recovery.
 	///
 	/// `lock_manager` coordinates access to the wallet's protected resources. Pick a backend
 	/// whose enforcement scope matches how the wallet is deployed — see [`crate::lock_manager`].
@@ -1542,10 +1545,10 @@ impl Wallet {
 		#[cfg(feature = "socks5-proxy")]
 		let chain_proxy = proxy_for_url(&config.socks5_proxy, chain_source.url())?;
 		let chain_source_client = ChainSource::new(
-			chain_source, properties.network, config.fallback_fee_rate,
+			chain_source, properties.network,
 			#[cfg(feature = "socks5-proxy")] chain_proxy.as_deref(),
 		).await?;
-		let chain = Arc::new(chain_source_client);
+		let chain = Arc::new(CachedChainSource::new(chain_source_client, config.fallback_fee_rate));
 		chain.require_version().await
 			.context("provided chain source doesn't meet version requirement")?;
 
@@ -1629,6 +1632,16 @@ impl Wallet {
 		lock_manager: Box<dyn LockManager>,
 	) -> (Wallet, rusqlite::Connection) {
 		let network = Network::Regtest;
+		let chain = Arc::new(CachedChainSource::offline_for_test(network));
+		Self::for_test_with_chain(network, chain, lock_manager).await
+	}
+
+	#[cfg(all(test, feature = "sqlite"))]
+	pub(crate) async fn for_test_with_chain(
+		network: Network,
+		chain: Arc<CachedChainSource>,
+		lock_manager: Box<dyn LockManager>,
+	) -> (Wallet, rusqlite::Connection) {
 		let seed = WalletSeed::new_from_seed(network, &[1; 64]);
 		let mut config = Config::network_default(network);
 		config.server_address = "http://127.0.0.1:1".to_owned();
@@ -1643,7 +1656,6 @@ impl Wallet {
 			mailbox_pubkey: None,
 		}).await.unwrap();
 
-		let chain = Arc::new(ChainSource::offline_for_test(network));
 		let notifications = NotificationDispatch::new();
 		let movements = Arc::new(MovementManager::new(db.clone(), notifications.clone()));
 		let exit = Exit::new(db.clone(), chain.clone(), movements.clone()).await.unwrap();
@@ -2365,6 +2377,11 @@ impl Wallet {
 				}
 			},
 			async {
+				if let Err(e) = self.sync_pending_htlcs().await {
+					warn!("Error syncing pending htlcs: {:#}", e);
+				}
+			},
+			async {
 				if let Err(e) = self.try_claim_all_lightning_receives(false).await {
 					warn!("Error claiming pending lightning receives: {:#}", e);
 				}
@@ -2417,8 +2434,8 @@ impl Wallet {
 
 	/// Progress unilateral exits
 	///
-	/// This risks spending users' funds because refreshing may cost fees and any
-	/// pending exits will be progressed.
+	/// This risks spending users' funds because progressing pending exits pays
+	/// onchain fees for their CPFP transactions.
 	pub async fn progress_exits(&self) -> anyhow::Result<()> {
 		self.exit_mgr().progress_exits_with_cpfp(&self, None).await?;
 		Ok(())
@@ -2476,9 +2493,20 @@ impl Wallet {
 
 		// Skip VTXOs already being exited.
 		let exiting = self.exit_mgr().get_exit_vtxo_ids().await;
-		let vtxos = self.inner.db.get_vtxos_by_state(&[VtxoStateKind::Spendable]).await?
+		let mut vtxos = self.inner.db.get_vtxos_by_state(&[VtxoStateKind::Spendable]).await?
 			.into_iter()
-			.filter(|v| !exiting.contains(&v.vtxo.id()));
+			.filter(|v| !exiting.contains(&v.vtxo.id()))
+			.collect::<Vec<_>>();
+		// Also retry claims below whose exit never got stored, e.g. after a crash. A canceled
+		// entry is one from before the claim, overwritten when the exit restarts: the user can't
+		// cancel an adopted exit, since cancel_exit refuses once the VTXO's funding tx is
+		// on-chain, which is what got it adopted.
+		//
+		// This assumes one process maintains the wallet, as the datadir lock enforces: another
+		// one could also find no live exit here and start a second one.
+		vtxos.extend(self.inner.db.get_exited_vtxos_without_live_exit().await?
+			.into_iter()
+			.filter(|v| !exiting.contains(&v.vtxo.id())));
 
 		// Check each candidate's funding tx in parallel.
 		let mut checked = FuturesUnordered::new();
@@ -2494,8 +2522,29 @@ impl Wallet {
 		let mut to_exit = Vec::new();
 		while let Some((vtxo, status)) = futures::StreamExt::next(&mut checked).await {
 			match status {
-				Ok(TxStatus::NotFound) => {},
+				Ok(TxStatus::NotFound) => if vtxo.state.kind() == VtxoStateKind::Exited {
+					// The claimed exit left the mempool, so the VTXO is spendable again.
+					match self.exit_mgr().release_vtxo_without_exit(vtxo.vtxo.id()).await {
+						Ok(true) => info!("Released VTXO {}, its claimed exit is no longer on-chain",
+							vtxo.vtxo.id(),
+						),
+						Ok(false) => {},
+						Err(e) => warn!("Failed to release VTXO {}: {:#}", vtxo.vtxo.id(), e),
+					}
+				},
 				Ok(_) => {
+					if vtxo.state.kind() == VtxoStateKind::Spendable {
+						// Claim it atomically, the snapshot is stale and a payment may hold it now.
+						let claimed = self.set_vtxo_states(
+							[vtxo.vtxo.id()], &VtxoState::Exited, &[VtxoStateKind::Spendable],
+						).await;
+						if let Err(e) = claimed {
+							info!("Not adopting the on-chain exit of VTXO {}: {:#}",
+								vtxo.vtxo.id(), e,
+							);
+							continue;
+						}
+					}
 					info!("VTXO {} was exited on-chain without us; routing it to a claimable exit",
 						vtxo.vtxo.id(),
 					);
@@ -2507,15 +2556,22 @@ impl Wallet {
 			}
 		}
 
-		if !to_exit.is_empty() {
-			self.exit_mgr().start_exit_for_vtxos(&to_exit).await
-				.context("failed to start exit for on-chain-exited VTXOs")?;
+		// One at a time, so one failure doesn't hold up the others. A failed one stays
+		// claimed without an exit and is retried on the next block.
+		let mut started = false;
+		for vtxo in &to_exit {
+			match self.exit_mgr().start_exit_for_vtxos(&[vtxo]).await {
+				Ok(()) => started = true,
+				Err(e) => warn!("Failed to start exit for on-chain-exited VTXO {}: {:#}",
+					vtxo.id(), e,
+				),
+			}
+		}
 
-			*lock = Some(tip);
+		*lock = Some(tip);
+		if started {
 			self.sync_exits().await
 				.context("failed to sync exits after starting new ones")?;
-		} else {
-			*lock = Some(tip);
 		}
 
 		Ok(())

@@ -576,6 +576,19 @@ pub trait BarkPersister: Send + Sync + 'static {
 		payment_hash: PaymentHash,
 	) -> anyhow::Result<Option<PaidInvoice>>;
 
+	/// Record the preimage of an htlc contract, ignore if already exists.
+	async fn store_htlc_preimage(
+		&self,
+		payment_hash: PaymentHash,
+		preimage: Preimage,
+	) -> anyhow::Result<()>;
+
+	/// Look up an htlc contract preimage by payment hash.
+	async fn get_htlc_preimage(
+		&self,
+		payment_hash: PaymentHash,
+	) -> anyhow::Result<Option<Preimage>>;
+
 	/// Record a settled incoming lightning receive, ignore if already exists.
 	async fn record_settled_lightning_receive(
 		&self,
@@ -626,6 +639,23 @@ pub trait BarkPersister: Send + Sync + 'static {
 		&self,
 		states: &[ExitStateKind],
 	) -> anyhow::Result<Vec<StoredExit>>;
+
+	/// List the [VtxoState::Exited] VTXOs without a live exit: none is stored, or the stored one
+	/// was canceled. Usually empty, while the Exited VTXOs and exit entries grow forever.
+	///
+	/// The default implementation loads both; backends that can filter in a query should.
+	///
+	/// Errors:
+	/// - Returns an error if the underlying query fails.
+	async fn get_exited_vtxos_without_live_exit(&self) -> anyhow::Result<Vec<WalletVtxo>> {
+		let live = self.get_exit_vtxo_entries().await?.into_iter()
+			.filter(|e| e.state.kind() != ExitStateKind::Canceled)
+			.map(|e| e.vtxo_id)
+			.collect::<std::collections::HashSet<_>>();
+		Ok(self.get_vtxos_by_state(&[VtxoStateKind::Exited]).await?.into_iter()
+			.filter(|v| !live.contains(&v.vtxo.id()))
+			.collect())
+	}
 
 	/// Fetch the exit entry for a single [Vtxo] ID, if any.
 	///
