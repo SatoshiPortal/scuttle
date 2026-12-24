@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bitcoin::{Amount, Network, ScriptBuf, SignedAmount, Transaction};
 use bitcoin::secp256k1::{Keypair, PublicKey};
-use bitcoin_ext::BlockDelta;
+use bitcoin_ext::{BlockDelta, BlockHeight};
 use bitcoin_ext::rpc::RpcApi;
 use cln_rpc::plugins::hold;
 
@@ -22,6 +22,7 @@ use bark::actions::lightning::receive::{self, LightningReceiveState};
 use bark::exit::ExitState;
 use bark::movement::{Movement, MovementStatus};
 use bark::persist::BarkPersister;
+use bark::persist::models::RoundStateId;
 use bark::persist::sqlite::SqliteClient;
 use bark::round::RoundStatus;
 use bark::vtxo::{ExpiryPayoutState, VtxoState};
@@ -60,6 +61,13 @@ struct PayoutProxy {
 	/// Pass a round's forfeits on, keep the unlock preimage the server
 	/// released and withhold the reply.
 	withhold_forfeit_reply: Arc<AtomicBool>,
+	/// Refuse the swap before forwarding it, after the durable checkpoint.
+	refuse_forfeits: Arc<AtomicBool>,
+	forfeit_refusals: Arc<AtomicUsize>,
+	/// Pretend the receipt is final before the chain has six confirmations.
+	premature_paid: Arc<AtomicBool>,
+	/// Report that every payout paid the full amount, without a fee.
+	overstate_payout: Arc<AtomicBool>,
 	released_preimage: Arc<Mutex<Option<UnlockPreimage>>>,
 	/// Report every round participation as cancelled for an expiry payout.
 	cancel_participation: Arc<AtomicBool>,
@@ -152,7 +160,13 @@ impl ArkRpcProxy for PayoutProxy {
 	async fn forfeit_vtxos(&self, upstream: &mut ArkClient, req: protos::ForfeitVtxosRequest)
 		-> Result<protos::ForfeitVtxosResponse, tonic::Status>
 	{
-		let response = upstream.forfeit_vtxos(req).await?.into_inner();
+		if self.refuse_forfeits.load(Ordering::SeqCst) {
+			self.forfeit_refusals.fetch_add(1, Ordering::SeqCst);
+			return Err(payout_decision_refusal());
+		}
+		let response = upstream.forfeit_vtxos(req).await.inspect_err(|_| {
+			self.forfeit_refusals.fetch_add(1, Ordering::SeqCst);
+		})?.into_inner();
 		self.forfeit_accepted.store(true, Ordering::SeqCst);
 		if self.withhold_forfeit_reply.load(Ordering::SeqCst) {
 			let preimage = response.unlock_preimage.as_slice().try_into().expect("32-byte preimage");
@@ -243,6 +257,21 @@ impl ArkRpcProxy for PayoutProxy {
 			return Err(tonic::Status::unavailable("status down during recovery"));
 		}
 		let mut res = upstream.get_vtxos_status_by_ids(req).await?.into_inner();
+		if self.premature_paid.load(Ordering::SeqCst) {
+			for status in &mut res.vtxos {
+				if let Some(receipt) = &mut status.expiry_payout {
+					receipt.state = protos::ExpiryPayoutState::Paid as i32;
+				}
+			}
+		}
+		if self.overstate_payout.load(Ordering::SeqCst) {
+			for receipt in res.vtxos.iter_mut().filter_map(|status| status.expiry_payout.as_mut()) {
+				if receipt.payout_sat > 0 {
+					receipt.payout_sat = receipt.gross_sat;
+					receipt.fee_sat = 0;
+				}
+			}
+		}
 		if self.decide.load(Ordering::SeqCst) {
 			for status in &mut res.vtxos {
 				status.spend_state = protos::VtxoSpendState::Spent as i32;
@@ -635,7 +664,7 @@ async fn expiry_payout_released_round_recovers_output_after_restart() {
 		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
 	let input = wallet.spendable_vtxos().await.unwrap().remove(0);
 	let round = wallet.refresh_vtxos_delegated(vec![input.id()]).await.unwrap().unwrap();
-	confirm_refresh_round(&ctx, &srv).await;
+	confirm_refresh_round(&ctx, &srv, &wallet).await;
 	proxy.hold_registration.store(true, Ordering::SeqCst);
 	tokio::time::timeout(Duration::from_secs(60), async {
 		let sync = wallet.sync_pending_rounds();
@@ -681,7 +710,7 @@ async fn expiry_payout_subset_spend_abort_preserves_finished_delegated_round() {
 	assert_eq!(inputs.len(), 2);
 
 	let round = wallet.refresh_vtxos_delegated(inputs.clone()).await.unwrap().unwrap();
-	confirm_refresh_round(&ctx, &srv).await;
+	confirm_refresh_round(&ctx, &srv, &wallet).await;
 
 	// Before syncing the finished round, try to spend a strict subset (1 of 2 inputs).
 	let addr = recipient.new_address().await.unwrap();
@@ -707,6 +736,7 @@ async fn round_payout_server(ctx: &TestContext) -> (Arc<Captaind>, PayoutProxy, 
 	let srv = ctx.captaind("server").no_vtxo_pool().cfg(|cfg| {
 		cfg.expiry_payouts = true;
 		cfg.vtxo_lifetime = BlockDelta::new(288);
+		cfg.min_board_amount = sat(PAYOUT.gross_sat);
 	}).create().await;
 	ctx.fund_captaind(&srv, btc(1)).await;
 	let proxy = PayoutProxy::default();
@@ -714,12 +744,15 @@ async fn round_payout_server(ctx: &TestContext) -> (Arc<Captaind>, PayoutProxy, 
 	(srv, proxy, server)
 }
 
-async fn confirm_refresh_round(ctx: &TestContext, srv: &Captaind) {
+async fn confirm_refresh_round(ctx: &TestContext, srv: &Captaind, wallet: &Wallet) {
 	let mut finished = srv.subscribe_log::<server_log::RoundFinished>();
 	srv.trigger_round().await;
-	finished.recv().wait(Duration::from_secs(60)).await.expect("round completed");
+	let round = finished.recv().wait(Duration::from_secs(60)).await.expect("round completed");
+	ctx.bitcoind().await_transaction(round.txid).await;
 	let tip = ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
 	srv.wait_for_sync_height(tip).await;
+	// A manual sync right after mining can still see the pre-round tip.
+	wallet.chain().invalidate_caches().await;
 }
 
 /// A server that took the forfeits of a delegated refresh and withholds the
@@ -732,12 +765,12 @@ async fn expiry_payout_keeps_forfeited_round_when_server_withholds_preimage() {
 		"bark_sdk/expiry_payout_keeps_forfeited_round_when_server_withholds_preimage",
 	).await;
 	let (srv, proxy, server) = round_payout_server(&ctx).await;
-	let wallet = ctx.bark_sdk("bark", &server).boarded(sat(200_000))
+	let wallet = ctx.bark_sdk("bark", &server).boarded(sat(PAYOUT.gross_sat))
 		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
 	let input = wallet.spendable_vtxos().await.unwrap().remove(0);
 	let round_id = wallet.refresh_vtxos_delegated(vec![input.id()]).await.unwrap()
 		.expect("refresh joined").id();
-	confirm_refresh_round(&ctx, &srv).await;
+	confirm_refresh_round(&ctx, &srv, &wallet).await;
 
 	// The forfeits go out and the reply is lost.
 	proxy.withhold_forfeit_reply.store(true, Ordering::SeqCst);
@@ -752,6 +785,7 @@ async fn expiry_payout_keeps_forfeited_round_when_server_withholds_preimage() {
 	srv.wait_for_sync_height(tip).await;
 	wallet.chain().invalidate_caches().await;
 	proxy.decide_for(&wallet);
+	proxy.refuse_forfeits.store(true, Ordering::SeqCst);
 	proxy.cancel_participation.store(true, Ordering::SeqCst);
 	wallet.sync().wait_millis(60_000).await;
 	assert_eq!(wallet.get_vtxo_by_id(input.id()).await.unwrap().expiry_payout_state,
@@ -778,6 +812,7 @@ async fn expiry_payout_keeps_forfeited_round_when_server_withholds_preimage() {
 	// Once the server answers honestly again, the refresh completes.
 	proxy.decide.store(false, Ordering::SeqCst);
 	proxy.cancel_participation.store(false, Ordering::SeqCst);
+	proxy.refuse_forfeits.store(false, Ordering::SeqCst);
 	proxy.withhold_forfeit_reply.store(false, Ordering::SeqCst);
 	let status = wallet.sync_pending_rounds().await.unwrap();
 	assert!(status.get(&round_id).is_some_and(|s| s.is_success()), "{status:?}");
@@ -785,6 +820,167 @@ async fn expiry_payout_keeps_forfeited_round_when_server_withholds_preimage() {
 	let spendable = wallet.spendable_vtxos().await.unwrap();
 	assert_eq!(spendable.iter().map(|v| v.id()).collect::<Vec<_>>(), vec![outputs[0].id()]);
 	assert_eq!(movement(&wallet, "bark.round").await.status, MovementStatus::Successful);
+}
+
+/// A refused swap at the durable forfeit checkpoint survives restart.
+#[tokio::test]
+async fn expiry_payout_closes_forfeited_round_after_confirmed_onchain_payout() {
+	let ctx = TestContext::new("bark_sdk/expiry_payout_closes_forfeited_round_after_confirmed_onchain_payout").await;
+	let (srv, proxy, server) = round_payout_server(&ctx).await;
+	let wm = srv.watchmand();
+	ctx.bitcoind().fund_addr(wm.wait_wallet_address().await, sat(1_000_000)).await;
+	let mnemonic = bip39::Mnemonic::generate(12).unwrap();
+	let wallet = ctx.bark_sdk("owner", &server).mnemonic(mnemonic.clone()).boarded(sat(200_000))
+		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
+	let input = wallet.spendable_vtxos().await.unwrap().remove(0);
+	let round = wallet.refresh_vtxos_delegated(vec![input.id()]).await.unwrap().unwrap();
+	confirm_refresh_round(&ctx, &srv, &wallet).await;
+	proxy.refuse_forfeits.store(true, Ordering::SeqCst);
+	wallet.sync_pending_rounds().await.unwrap();
+	assert!(!proxy.forfeit_accepted.load(Ordering::SeqCst));
+	assert_eq!(proxy.forfeit_refusals.load(Ordering::SeqCst), 1, "must reach the forfeit checkpoint");
+	assert_eq!(wallet.pending_round_states().await.unwrap().len(), 1);
+	let config = wallet.config().clone();
+	let script = wallet.payout_script();
+	wallet.stop_daemon_wait().await.unwrap();
+	drop(wallet);
+
+	let tip = ctx.bitcoind().get_block_count().await as u32;
+	let expired = ctx.generate_blocks(input.expiry_height().to_u32() + 1 - tip).await;
+	srv.wait_for_sync_height(expired).await;
+	wm.wait_for_sync_height(expired).await;
+	let payout = async {
+		loop {
+			wm.trigger_sweep().await;
+			if let Some(tx) = mempool_payout(&ctx, &script) {
+				break tx;
+			}
+			tokio::time::sleep(poll_interval()).await;
+		}
+	}.wait_millis(60_000).await;
+	assert!(payout.input.iter().any(|i| i.previous_output == input.vtxo.chain_anchor()));
+	let height = ctx.generate_blocks(5).await;
+	wm.wait_for_sync_height(height).await;
+	srv.wait_for_sync_height(height).await;
+	let wallet = Wallet::open(Network::Regtest,
+		bark::WalletSeed::new_from_mnemonic(Network::Regtest, &mnemonic), config,
+		bark::OpenWalletArgs { datadir: Some(ctx.datadir.join("owner")), run_daemon: false, ..Default::default() },
+	).await.unwrap();
+	// Let captaind answer the retries itself. Only the receipt depth is
+	// misreported. The refusal and on-chain payment are both real.
+	proxy.refuse_forfeits.store(false, Ordering::SeqCst);
+	proxy.premature_paid.store(true, Ordering::SeqCst);
+	wallet.sync_pending_rounds().await.unwrap();
+	assert_eq!(wallet.pending_round_states().await.unwrap().len(), 1);
+	assert_eq!(movement(&wallet, "bark.round").await.status, MovementStatus::Pending);
+	proxy.premature_paid.store(false, Ordering::SeqCst);
+	let height = ctx.generate_blocks(1).await;
+	wm.wait_for_sync_height(height).await;
+	srv.wait_for_sync_height(height).await;
+	wallet.chain().invalidate_caches().await;
+	let status = wallet.sync_pending_rounds().await.unwrap();
+	assert!(matches!(status.get(&round.id()), Some(RoundStatus::Canceled)), "{status:?}");
+	assert!(wallet.sync_pending_rounds().await.unwrap().is_empty());
+	assert!(wallet.pending_round_states().await.unwrap().is_empty());
+	assert_eq!(wallet.pending_round_balance().await.unwrap(), Amount::ZERO);
+	assert_eq!(wallet.get_vtxo_by_id(input.id()).await.unwrap().state, VtxoState::Spent);
+	assert_eq!(movement(&wallet, "bark.round").await.status, MovementStatus::Failed);
+}
+
+/// A refresh whose forfeits the server refused, of a VTXO whose tree is partly
+/// on chain and of a VTXO that is worth less than the payout fee. Each has its
+/// own root. The payouts settle the round once the chain shows them, although
+/// the server charges more than the fee that the wallet expects.
+#[tokio::test]
+async fn expiry_payout_closes_refused_round_of_unrolled_and_uneconomical_inputs() {
+	let ctx = TestContext::new("bark_sdk/expiry_payout_closes_refused_round_of_unrolled_and_uneconomical_inputs").await;
+	let (_servers, proxy, wallet, round) = refused_refresh_after_payout(&ctx, sat(1_600), 300).await;
+
+	// The server claims more than the payout transaction pays.
+	proxy.overstate_payout.store(true, Ordering::SeqCst);
+	wallet.sync_pending_rounds().await.unwrap();
+	assert_eq!(proxy.forfeit_refusals.load(Ordering::SeqCst), 2, "the server must refuse the forfeits");
+	assert_eq!(wallet.pending_round_states().await.unwrap().len(), 1);
+	proxy.overstate_payout.store(false, Ordering::SeqCst);
+
+	let status = wallet.sync_pending_rounds().await.unwrap();
+	assert!(matches!(status.get(&round), Some(RoundStatus::Canceled)), "{status:?}");
+	assert!(wallet.pending_round_states().await.unwrap().is_empty());
+	assert!(wallet.spendable_vtxos().await.unwrap().is_empty());
+}
+
+/// The server keeps a VTXO that is worth much more than the fee that the
+/// wallet expects. The wallet does not drop the round on that receipt.
+#[tokio::test]
+async fn expiry_payout_keeps_refused_round_when_server_keeps_a_vtxo() {
+	let ctx = TestContext::new("bark_sdk/expiry_payout_keeps_refused_round_when_server_keeps_a_vtxo").await;
+	let (_servers, proxy, wallet, round) = refused_refresh_after_payout(&ctx, sat(15_000), 3_000).await;
+	wallet.sync_pending_rounds().await.unwrap();
+	assert_eq!(proxy.forfeit_refusals.load(Ordering::SeqCst), 2, "the server must refuse the forfeits");
+	assert!(wallet.pending_round_states().await.unwrap().iter().any(|state| state.id() == round));
+}
+
+/// Refresh a round VTXO and a board of `small` sats, refuse the forfeits, and
+/// let both expire. The first transaction of the round VTXO's path confirms
+/// before the expiry. Returns once both payouts are final: the round VTXO is
+/// paid and the board, worth less than the payout fee, is not.
+async fn refused_refresh_after_payout(
+	ctx: &TestContext, small: Amount, weight_vb: u64,
+) -> ((Arc<Captaind>, ArkRpcProxyServer), PayoutProxy, Wallet, RoundStateId) {
+	let srv = ctx.captaind("server").no_vtxo_pool().cfg(|cfg| {
+		cfg.expiry_payouts = true;
+		cfg.vtxo_lifetime = BlockDelta::new(288);
+		cfg.min_board_amount = sat(1_000);
+	}).watchmand_cfg(move |cfg| cfg.watchman.expiry_payout_weight_vb = weight_vb).create().await;
+	ctx.fund_captaind(&srv, btc(1)).await;
+	let wm = srv.watchmand();
+	ctx.bitcoind().fund_addr(wm.wait_wallet_address().await, sat(1_000_000)).await;
+	let proxy = PayoutProxy::default();
+	let server = srv.start_proxy_no_mailbox(proxy.clone()).await;
+	let wallet = ctx.bark_sdk("owner", &server).funded(sat(1_000_000)).boarded(sat(200_000))
+		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
+
+	let board = wallet.spendable_vtxos().await.unwrap().remove(0);
+	wallet.refresh_vtxos_delegated(vec![board.id()]).await.unwrap().unwrap();
+	confirm_refresh_round(ctx, &srv, &wallet).await;
+	wallet.sync().await;
+	let refreshed = wallet.spendable_vtxos().await.unwrap().remove(0).id();
+	let refreshed = wallet.get_full_vtxo(refreshed).await.unwrap();
+	let small = ctx.board(&wallet, &[small]).await.remove(0);
+
+	proxy.refuse_forfeits.store(true, Ordering::SeqCst);
+	let round = wallet.refresh_vtxos_delegated(vec![refreshed.id(), small.id()]).await.unwrap().unwrap().id();
+	confirm_refresh_round(ctx, &srv, &wallet).await;
+	wallet.sync_pending_rounds().await.unwrap();
+	assert_eq!(proxy.forfeit_refusals.load(Ordering::SeqCst), 1, "must reach the forfeit checkpoint");
+	proxy.refuse_forfeits.store(false, Ordering::SeqCst);
+
+	let path = refreshed.transactions().map(|step| step.tx).collect::<Vec<_>>();
+	assert!(path.len() > 1, "the path needs a transaction below the first");
+	ctx.mine(&path[..1]).await;
+
+	mine_past(ctx, &srv, &wallet, refreshed.expiry_height().max(small.expiry_height())).await;
+	async {
+		loop {
+			let tip = BlockHeight::new(ctx.bitcoind().get_block_count().await as u32);
+			wm.wait_for_sync_height(tip).await;
+			wm.trigger_sweep().await;
+			tokio::time::sleep(poll_interval()).await;
+			srv.wait_for_sync_height(ctx.generate_blocks(1).await).await;
+			let paid = wallet.expiry_payout(refreshed.id()).await.unwrap()
+				.is_some_and(|receipt| receipt.status == ExpiryPayoutState::Paid);
+			let core = ctx.bitcoind().sync_client();
+			let anchor = small.vtxo.chain_anchor();
+			if paid && core.get_tx_out(&anchor.txid, anchor.vout, None).unwrap().is_none() {
+				break;
+			}
+		}
+	}.wait_millis(120_000).await;
+	let kept = wallet.expiry_payout(small.id()).await.unwrap().unwrap();
+	assert_eq!((kept.status, kept.payout), (ExpiryPayoutState::Forfeited, Amount::ZERO));
+	srv.wait_for_sync_height(ctx.generate_blocks(6).await).await;
+	wallet.chain().invalidate_caches().await;
+	((srv, server), proxy, wallet, round)
 }
 
 /// A refresh that the wallet knows is issued, and that the server then
@@ -800,7 +996,7 @@ async fn expiry_payout_cancels_issued_refresh_before_forfeits() {
 	let input = wallet.spendable_vtxos().await.unwrap().remove(0);
 	let round_id = wallet.refresh_vtxos_delegated(vec![input.id()]).await.unwrap()
 		.expect("refresh joined").id();
-	confirm_refresh_round(&ctx, &srv).await;
+	confirm_refresh_round(&ctx, &srv, &wallet).await;
 
 	// The wallet stores the issued round, but its forfeits do not go out.
 	proxy.fail_forfeit_nonces.store(true, Ordering::SeqCst);

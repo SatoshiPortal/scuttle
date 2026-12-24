@@ -903,7 +903,21 @@ impl RoundState {
 				let forfeits = hark_forfeit_bundles(wallet, &self.participation, unlock_hash)
 					.await.context("error signing forfeits again after having \
 						sent forfeit signatures to server")?;
-				self.finish_swap(wallet, &forfeits).await.map(SyncStep::Done)
+				match self.finish_swap(wallet, &forfeits).await {
+					Err(e) if crate::expiry_payout::is_decided_for_payout(&e) => {
+						match wallet.verify_round_settled_by_expiry_payouts(&self.participation).await {
+							Ok(true) => {
+								info!("All round inputs settled by confirmed expiry payouts");
+								self.flow = RoundFlowState::Canceled;
+								return Ok(SyncStep::Checkpoint);
+							},
+							Ok(false) => {},
+							Err(err) => warn!("Could not verify round expiry payouts: {err:#}"),
+						}
+						Err(e)
+					},
+					result => result.map(SyncStep::Done),
+				}
 			},
 		}
 	}

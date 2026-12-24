@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use anyhow::Context;
-use bitcoin::{Amount, ScriptBuf, SignedAmount};
+use bitcoin::{Amount, OutPoint, ScriptBuf, SignedAmount, Transaction};
+use bitcoin_ext::{BlockHeight, TxStatus};
 use bitcoin::secp256k1::Keypair;
 use log::warn;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use ark::{ProtocolEncoding, Vtxo, VtxoId, VtxoPolicy};
 use ark::address::VtxoDelivery;
 use ark::attestations::LightningSendIntent;
+use ark::fees::{DEFAULT_EXPIRY_PAYOUT_WEIGHT_VB, ExpiryPayoutFees};
 use ark::lightning::Bolt11InvoiceExt;
 use ark::mailbox::BlindedMailboxIdentifier;
 use ark::vtxo::Full;
@@ -32,6 +34,7 @@ use crate::Wallet;
 use crate::actions::WalletAction;
 use crate::actions::lightning::{pay, receive};
 use crate::actions::offboard::{self, Offboard};
+use crate::daemon::tip_watcher::TipSource;
 use crate::movement::MovementStatus;
 use crate::movement::update::MovementUpdate;
 use crate::round::RoundParticipation;
@@ -112,7 +115,146 @@ impl ServerVtxoStatus {
 	}
 }
 
+/// The inputs of a round that one expired tree output held, and the payout that
+/// the server reports for them.
+#[derive(Default)]
+struct RootPayout {
+	expiry: BlockHeight,
+	gross: Amount,
+	payout: Amount,
+	/// The amount of the inputs that the server reports no payout for.
+	unpaid: Amount,
+}
+
+impl RootPayout {
+	/// The server charges an owner one fee for each root and does not pay a
+	/// remainder below dust. The inputs it pays nothing for are then worth
+	/// less than the fee and dust together.
+	fn unpaid_is_uneconomical(&self, fee: Amount, dust: Amount) -> bool {
+		self.unpaid < fee + dust
+	}
+}
+
 impl Wallet {
+	/// The fee that this wallet expects for one root paid by `tx`: at the
+	/// feerate that `tx` paid the miners or at the wallet's own estimate,
+	/// whichever is higher. The feerate of the server's decision is not on
+	/// the chain.
+	async fn expected_payout_fee(&self, tx: &Transaction) -> anyhow::Result<Amount> {
+		let mut fee = Amount::ZERO;
+		for input in &tx.input {
+			let prev = input.previous_output;
+			let parent = self.chain().get_tx(&prev.txid).await?.context("missing payout prevout")?;
+			let value = parent.output.get(prev.vout as usize).context("missing payout input")?.value;
+			fee = fee.checked_add(value).context("payout input overflow")?;
+		}
+		for output in &tx.output {
+			fee = fee.checked_sub(output.value).context("payout fee underflow")?;
+		}
+		let mined = fee.div_by_weight_ceil(tx.weight()).context("payout feerate overflow")?;
+		let rate = mined.max(self.chain().fee_rates().await.regular);
+		ExpiryPayoutFees { weight_vb: DEFAULT_EXPIRY_PAYOUT_WEIGHT_VB }
+			.calculate(rate).context("payout fee overflow")
+	}
+
+	/// The last confirmed output on the path from the chain anchor to `vtxo`.
+	/// If a part of the tree is on chain, an expiry payout spends this output
+	/// instead of the chain anchor.
+	async fn confirmed_path_output(&self, vtxo: &Vtxo<Full>) -> anyhow::Result<OutPoint> {
+		let mut point = vtxo.chain_anchor();
+		for item in vtxo.transactions() {
+			let txid = item.tx.compute_txid();
+			if self.chain().refresh_tx_status(txid).await?.confirmed_height().is_none() {
+				break;
+			}
+			point = OutPoint::new(txid, item.output_idx as u32);
+		}
+		Ok(point)
+	}
+
+	/// Whether the chain shows that every input of a round was paid out at its
+	/// expiry, with six confirmations. Only then can the wallet drop a round
+	/// whose forfeits may have gone out.
+	///
+	/// Fails if the chain contradicts a final receipt of the server.
+	pub(crate) async fn verify_round_settled_by_expiry_payouts(
+		&self, participation: &RoundParticipation,
+	) -> anyhow::Result<bool> {
+		let inputs = &participation.inputs;
+		let Some(start) = inputs.iter().map(|v| v.expiry_height()).min() else { return Ok(false) };
+		// Read the tip before the path of each input. A path transaction as
+		// deep as a payout has to be is then found confirmed.
+		let tip = TipSource::tip_ref(self.chain().as_ref()).await?.height;
+		if inputs.iter().any(|v| v.expiry_height() > tip) {
+			return Ok(false);
+		}
+		let ids = inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+		if !self.check_expiry_payout(&ids).await? {
+			return Ok(false);
+		}
+		let mut roots = HashMap::<OutPoint, RootPayout>::new();
+		for input in inputs {
+			if self.get_vtxo_by_id(input.id()).await?.state != VtxoState::Spent {
+				return Ok(false);
+			}
+			let Some(receipt) = self.expiry_payout(input.id()).await? else { return Ok(false) };
+			if receipt.status == ExpiryPayoutState::Pending {
+				return Ok(false);
+			}
+			ensure!(receipt.gross == input.amount()
+				&& receipt.fee.checked_add(receipt.payout) == Some(receipt.gross)
+				&& (receipt.payout == Amount::ZERO) == (receipt.status == ExpiryPayoutState::Forfeited),
+				"the expiry payout receipt of VTXO {} is inconsistent", input.id(),
+			);
+			let root = roots.entry(self.confirmed_path_output(input).await?).or_default();
+			root.expiry = root.expiry.max(input.expiry_height());
+			root.gross = root.gross.checked_add(receipt.gross).context("payout gross overflow")?;
+			root.payout = root.payout.checked_add(receipt.payout).context("payout overflow")?;
+			if receipt.payout == Amount::ZERO {
+				root.unpaid = root.unpaid.checked_add(receipt.gross).context("payout gross overflow")?;
+			}
+		}
+		// The scan below reads every block since the expiry on bitcoind.
+		for point in roots.keys() {
+			if !self.chain().outpoint_spent_confirmed(*point).await? {
+				return Ok(false);
+			}
+		}
+
+		#[allow(deprecated)]
+		let spends = self.chain().txs_spending_inputs(roots.keys().copied(), start).await?;
+		let script = self.payout_script();
+		let mut payments = HashMap::new();
+		for (point, root) in roots {
+			let Some(&(txid, TxStatus::Confirmed(block))) = spends.get(&point) else { return Ok(false) };
+			// The server counts six confirmations the same way.
+			if block.height < root.expiry || tip.to_u32().saturating_sub(block.height.to_u32()) < 5
+				|| self.chain().refresh_tx_status(txid).await? != TxStatus::Confirmed(block)
+			{
+				return Ok(false);
+			}
+			if !payments.contains_key(&txid) {
+				let tx = self.chain().get_tx(&txid).await?.context("missing payout transaction")?;
+				let paid = tx.output.iter().filter(|o| o.script_pubkey == script)
+					.try_fold(Amount::ZERO, |sum, o| sum.checked_add(o.value)).context("payout overflow")?;
+				payments.insert(txid, (self.expected_payout_fee(&tx).await?, paid));
+			}
+			// Roots can share a transaction, so count each payout output once.
+			let (fee, paid) = payments.get_mut(&txid).context("missing payout")?;
+			*paid = paid.checked_sub(root.payout).with_context(|| format!(
+				"transaction {txid} pays this wallet less than the {} reported for {point}", root.payout,
+			))?;
+			ensure!(root.unpaid_is_uneconomical(*fee, script.minimal_non_dust()),
+				"the server paid nothing for {} of {point}, more than the expected fee of {fee}", root.unpaid,
+			);
+			if root.payout > Amount::ZERO && root.gross - root.payout > *fee {
+				warn!("The expiry payout of {point} in {txid} charged {}, more than the expected fee of {fee}",
+					root.gross - root.payout);
+			}
+		}
+		Ok(true)
+	}
+
 	/// Whether the wallet is connected to a server in expiry payout mode.
 	///
 	/// This does not connect: it is `false` while the wallet has no
@@ -739,10 +881,23 @@ fn expiry_payout_state(payout: &protos::ExpiryPayout) -> anyhow::Result<ExpiryPa
 
 #[cfg(all(test, feature = "sqlite"))]
 mod test {
+	use super::RootPayout;
+	use bitcoin::Amount;
 	use ark::test_util::VTXO_VECTORS;
 
 	use crate::Wallet;
 	use crate::vtxo::{VtxoLockHolder, VtxoState};
+
+	/// The server can keep a root of a wallet only if the fee leaves less
+	/// than dust of it.
+	#[test]
+	fn unpaid_inputs_must_be_below_the_fee_and_dust() {
+		let sat = Amount::from_sat;
+		let unpaid = |amount| RootPayout { gross: amount, unpaid: amount, ..Default::default() };
+		assert!(unpaid(Amount::ZERO).unpaid_is_uneconomical(Amount::ZERO, sat(330)));
+		assert!(unpaid(sat(1_729)).unpaid_is_uneconomical(sat(1_400), sat(330)));
+		assert!(!unpaid(sat(1_730)).unpaid_is_uneconomical(sat(1_400), sat(330)));
+	}
 
 	/// A round output that waits for the server to report its owner mailbox
 	/// counts as pending in a round, so the balance does not drop meanwhile.
