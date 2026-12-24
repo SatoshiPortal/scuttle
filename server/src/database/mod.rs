@@ -65,7 +65,10 @@ use ark::lightning::{PaymentHash, Preimage};
 use ark::mailbox::{MailboxIdentifier, MailboxType};
 use ark::encode::ProtocolEncoding;
 
+use bitcoin_ext::BlockHeight;
+
 use crate::error::ContextExt;
+use crate::nursery::NurseryTxKind;
 use crate::wallet::WalletKind;
 use crate::config::Postgres as PostgresConfig;
 use crate::ln::LightningFailureKind;
@@ -1028,6 +1031,7 @@ impl<'t> Tx<'t> {
 		forfeit_result: &OffboardForfeitResult,
 		user_fee_sat: u64,
 		onchain_fee_sat: u64,
+		confirm_target: BlockHeight,
 	) -> anyhow::Result<()>
 	where
 		P: ark::vtxo::Policy,
@@ -1069,6 +1073,10 @@ impl<'t> Tx<'t> {
 		// register the connector output vtxo directly into the frontier, so
 		// the watchman can sweep it once the input vtxos have expired
 		self.add_funding_vtxos_to_frontier(offboard_txid, None).await?;
+
+		// A retry can recover and broadcast the signed transaction as soon as
+		// this transaction commits, before the wallet has persisted it.
+		self.upsert_nursery_tx(offboard_tx, NurseryTxKind::Offboard, confirm_target).await?;
 
 		Ok(())
 	}

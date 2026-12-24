@@ -627,11 +627,19 @@ async fn postgres_offboards() {
 		connector_tx: None,
 		connector_vtxos: vec![],
 	};
-	db.write(async |t| t.register_offboard(&[&vtxo], &offboard_tx, &forfeit_result, 0, 0).await).await.unwrap();
+	db.write(async |t| t.register_offboard(&[&vtxo], &offboard_tx, &forfeit_result, 0, 0, BlockHeight::new(123)).await).await.unwrap();
 
 	let uncommitted = db.read(async |t| t.get_uncommitted_offboards().await).await.unwrap();
 	assert_eq!(uncommitted.len(), 1, "one uncommitted offboard");
 	assert_eq!(uncommitted[0].txid, offboard_txid);
+
+	// The signed tx can already be replayed. It must be tracked before
+	// commit_offboard persists the wallet or broadcasts anything.
+	let nursery = db.read(async |t| t.list_nursery_txs(true, true).await).await.unwrap();
+	assert_eq!(nursery.len(), 1);
+	assert_eq!(nursery[0].txid, offboard_txid);
+	assert_eq!(nursery[0].confirm_target_height, BlockHeight::new(123));
+	assert_eq!(nursery[0].confirmed_at_height, None);
 
 	// Mark the vtxo is spent (offboarded_in set), trying to offboard again should fail
 	let offboard_tx2 = dummy_tx(3);
@@ -641,8 +649,9 @@ async fn postgres_offboards() {
 		connector_tx: None,
 		connector_vtxos: vec![],
 	};
-	let result = db.write(async |t| t.register_offboard(&[&vtxo], &offboard_tx2, &forfeit_result2, 0, 0).await).await;
+	let result = db.write(async |t| t.register_offboard(&[&vtxo], &offboard_tx2, &forfeit_result2, 0, 0, BlockHeight::new(123)).await).await;
 	assert!(result.is_err(), "double-offboard should fail");
+	assert_eq!(db.read(async |t| t.list_nursery_txs(true, true).await).await.unwrap().len(), 1);
 
 	// Commit the offboard
 	db.write(async |t| t.mark_offboard_committed(offboard_txid).await).await.unwrap();

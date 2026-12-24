@@ -16,7 +16,7 @@ use ark::ProtocolEncoding;
 use ark::attestations::RoundParticipationStatusAttestation;
 use server::database::Db;
 use server::database::expiry_payout::ownership::{OwnershipDisposition, OwnershipEvidence};
-use server_log::ProgressBroadcast;
+use server_log::{NurseryTxConfirmed, ProgressBroadcast};
 use server_rpc::protos;
 
 use ark_testing::{btc, sat, TestContext};
@@ -196,6 +196,59 @@ impl captaind::proxy::ArkRpcProxy for HoldFinish {
 		self.response.lock().unwrap().get_or_insert_with(|| result.clone());
 		result
 	}
+}
+
+/// The payout of a tree waits for the confirmation of an offboard out of it. A
+/// client can get the signed offboard from a retry and broadcast it before the
+/// server's wallet stored it. The server must see that confirmation too, or the
+/// other owners of the tree are never paid.
+#[tokio::test]
+async fn expiry_payout_offboard_confirmed_before_the_wallet_commit_frees_its_tree() {
+	let ctx = TestContext::new("server/expiry_payout_offboard_confirmed_before_the_wallet_commit_frees_its_tree").await;
+	let srv = ctx.captaind("server").bitcoind(ctx.bitcoind_arc()).no_vtxo_pool().funded(btc(1))
+		.cfg(|cfg| { cfg.expiry_payouts = true; cfg.vtxo_lifetime = BlockDelta::new(24); }).watchmand().create().await;
+	let (arrived, request) = oneshot::channel();
+	let gate = HoldFinish {
+		arrived: Arc::new(Mutex::new(Some(arrived))),
+		release: Arc::new(Notify::new()),
+		response: Arc::new(Mutex::new(None)),
+	};
+	let proxy = srv.start_proxy_no_mailbox(gate.clone()).await;
+	let wallet = Arc::new(ctx.bark_sdk("sender", &proxy).boarded(sat(100_000))
+		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await);
+	let other = ctx.bark_sdk("other", &srv).cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
+	wallet.send_arkoor_payment(&other.new_address().await.unwrap(), sat(30_000)).await.unwrap();
+	other.sync().await;
+	let paid = other.spendable_vtxos().await.unwrap().pop().unwrap();
+	let change = wallet.spendable_vtxos().await.unwrap().pop().unwrap();
+	assert_eq!(paid.vtxo.chain_anchor(), change.vtxo.chain_anchor());
+	fund_watchman(&ctx, &srv, sat(100_000)).await;
+
+	let address = ctx.bitcoind().get_new_address();
+	let offboard = tokio::spawn({
+		let wallet = wallet.clone();
+		async move { wallet.offboard_vtxos([change.id()], address).await }
+	});
+	let request = request.wait_millis(15_000).await.unwrap();
+	let mut confirmed = srv.subscribe_log::<NurseryTxConfirmed>();
+	let mut rpc = srv.get_public_rpc().await;
+	let db = Db::connect(&srv.config().postgres).await.unwrap();
+	db.write(async |t| {
+		// The offboard is registered, but the wallet cannot store it yet.
+		t.batch_execute("LOCK TABLE wallet_changeset IN SHARE ROW EXCLUSIVE MODE").await?;
+		gate.release.notify_one();
+		wait_for_query_lock(t, "INSERT INTO wallet_changeset%").await?;
+		let signed = rpc.finish_offboard(request).await.unwrap().into_inner().signed_offboard_tx;
+		let signed = deserialize::<Transaction>(&signed).unwrap();
+		ctx.mine([&signed]).await;
+		assert_eq!(confirmed.recv().wait_millis(15_000).await.unwrap().txid, signed.compute_txid());
+		Ok(())
+	}).await.unwrap();
+	offboard.wait_millis(20_000).await.unwrap().unwrap();
+
+	mine_past(&ctx, &srv, paid.expiry_height()).await;
+	let (_, payout) = wait_payout(&db, paid.id()).await;
+	payout_output(&payout, &other.payout_script(), paid.amount() - EXPIRY_PAYOUT_FEE);
 }
 
 #[derive(Clone, Copy)]

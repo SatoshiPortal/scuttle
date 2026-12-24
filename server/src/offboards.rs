@@ -532,6 +532,7 @@ impl Server {
 		let user_fee_sat = user_fee.to_sat();
 		if let Err(e) = self.db.write(async |t| t.register_offboard(
 			&vtxo_refs, &signed_tx, &forfeit_txs, user_fee_sat, onchain_fee.to_sat(),
+			self.nursery_confirm_target(),
 		).await).await {
 			error!("Failed to register offboard {} in db: {:#}", offboard_txid, e);
 			// Return the refusal, but not the rest of the error, which can
