@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{bail, Context};
 
 use tokio::sync::watch;
@@ -121,6 +123,7 @@ impl BlockIndex {
 	///
 	/// Returns `Ok(false)` if the sync was already completed and nothing happened.
 	pub async fn sync(&mut self) -> anyhow::Result<bool> {
+		let mut observed_at = Instant::now();
 		let bitcoind_tip = bcd::tip(&self.bitcoind).await
 			.context("Failed to get bitcoind tip")?;
 
@@ -194,6 +197,17 @@ impl BlockIndex {
 			let block_ref = block_data.block_ref;
 			self.add_block(block_data).await?;
 			stored_tip = block_ref;
+
+			// A slow listener can take longer than a block interval. Publish
+			// new observations without extending this pass or moving sync_tip.
+			if observed_at.elapsed() >= Duration::from_secs(5) {
+				match bcd::tip(&self.bitcoind).await {
+					Ok(tip) if tip != self.chain_tip() => self.update_tip(tip),
+					Ok(_) => {},
+					Err(e) => warn!("Failed to refresh chain tip during sync: {e}"),
+				}
+				observed_at = Instant::now();
+			}
 		}
 
 		Ok(true)
