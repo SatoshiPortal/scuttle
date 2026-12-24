@@ -415,7 +415,8 @@ async fn expiry_payout_far_htlc_send_expiry_is_refused() {
 	let ctx = TestContext::new("server/expiry_payout_far_htlc_send_expiry_is_refused").await;
 	for payouts in [true, false] {
 		let name = if payouts { "payout" } else { "upstream" };
-		let srv = ctx.captaind(name).no_vtxo_pool().cfg(move |cfg| cfg.expiry_payouts = payouts).create().await;
+		let srv = ctx.captaind(name).bitcoind(ctx.bitcoind_arc()).no_vtxo_pool()
+			.cfg(move |cfg| cfg.expiry_payouts = payouts).create().await;
 		let wallet = ctx.bark_sdk(&format!("{name}_sender"), &srv).boarded(sat(100_000)).boarded(sat(100_000))
 			.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
 		let inputs = full_vtxos(&wallet).await;
@@ -435,8 +436,22 @@ async fn expiry_payout_far_htlc_send_expiry_is_refused() {
 			let error = far.unwrap_err();
 			assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
 			assert!(error.message().contains("too high"), "{error}");
-			send(&inputs[0], expiry).await.expect("the expiry that the wallet asks for is accepted");
-			send(&inputs[1], expiry + BlockDelta::new(6)).await.expect("the end of the slack is accepted");
+			// Freeze the index after it sampled Core. The same deadline is
+			// now valid against Core, but the server must not sign yet.
+			let db = Db::connect(&srv.config().postgres).await.unwrap();
+			let ahead = BlockDelta::new(7);
+			db.write(async |t| {
+				t.batch_execute("LOCK TABLE captaind_block IN ACCESS EXCLUSIVE MODE").await?;
+				wait_for_query_lock(t, "SELECT height, hash FROM captaind_block%").await?;
+				ctx.bitcoind().generate(7).await;
+				let error = send(&inputs[0], expiry + ahead).await.unwrap_err();
+				assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+				assert!(error.message().contains("lagging"), "{error}");
+				Ok(())
+			}).await.unwrap();
+			srv.wait_for_sync_height(tip + ahead).await;
+			send(&inputs[0], expiry + ahead).await.expect("accepted after catching up");
+			send(&inputs[1], expiry + ahead + BlockDelta::new(6)).await.expect("the end of the slack is accepted");
 		} else {
 			far.expect("a server without expiry payouts accepts a later expiry");
 		}

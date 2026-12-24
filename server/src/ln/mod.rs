@@ -55,6 +55,18 @@ use crate::{check_max_amount, telemetry, Server, CAPTAIND_API_KEY};
 /// tree, so its expiry must stay close to the one the server asks for.
 const PAYOUT_HTLC_EXPIRY_SLACK: BlockDelta = BlockDelta::new(6);
 
+// Only called for a request that exceeds the cached bound. A newer tip
+// changes the error the client sees, never the inputs we accept for signing.
+fn reject_excess_expiry(
+	requested: BlockHeight, tip: BlockHeight, live: BlockHeight, delta: BlockDelta,
+) -> anyhow::Result<()> {
+	warn!(%tip, %live, %requested, %delta, "Lightning send HTLC expiry exceeded cached tip bound");
+	if requested > live + delta + PAYOUT_HTLC_EXPIRY_SLACK {
+		return badarg!("requested expiry is too high. our tip is {live}");
+	}
+	unavailable!("server chain view is lagging behind chain tip (observed {tip}, live {live}); retry shortly")
+}
+
 /// Validate the client-requested HTLC-recv VTXO expiry leaves at
 /// least `htlc_expiry_delta` blocks of settlement margin below the
 /// inbound Lightning HTLC expiry, both for the request and the
@@ -306,7 +318,12 @@ impl Server {
 				);
 			}
 			if self.config.expiry_payouts && requested_policy.htlc_expiry > expiry + PAYOUT_HTLC_EXPIRY_SLACK {
-				return badarg!("requested expiry is too high. our tip is {tip}");
+				let Ok(Ok(live)) = tokio::time::timeout(
+					Duration::from_secs(2), crate::bitcoind::tip(&self.bitcoind),
+				).await else {
+					return unavailable!("could not verify live chain tip, retry shortly");
+				};
+				reject_excess_expiry(requested_policy.htlc_expiry, tip, live.height, self.config.htlc_send_expiry_delta)?;
 			}
 
 			if self.db.read(async |t| t.get_open_lightning_payment_attempt_by_payment_hash(
@@ -1310,6 +1327,16 @@ mod tests {
 	use ark::lightning::Bolt11Invoice;
 
 	use super::*;
+
+	#[test]
+	fn payout_htlc_expiry_distinguishes_lag_from_excess() {
+		let tip = BlockHeight::new(100);
+		let requested = tip + DELTA + BlockDelta::new(7);
+		let bad = reject_excess_expiry(requested, tip, tip, DELTA).unwrap_err();
+		assert!(bad.is::<crate::error::BadArgument>());
+		let lag = reject_excess_expiry(requested, tip, BlockHeight::new(107), DELTA).unwrap_err();
+		assert!(lag.is::<crate::error::Unavailable>());
+	}
 
 	/// Typical config delta used in tests.
 	const DELTA: BlockDelta = BlockDelta::new(40);
