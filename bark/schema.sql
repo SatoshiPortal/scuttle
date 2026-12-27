@@ -256,3 +256,7 @@ CREATE TABLE mailbox_key (
 		id INTEGER PRIMARY KEY CHECK (id = 1),
 		mailbox_pubkey TEXT NOT NULL CHECK (length(mailbox_pubkey) = 66)
 	);
+CREATE INDEX idx_bark_movements_sent_to_movement_id
+			ON bark_movements_sent_to (movement_id);
+CREATE INDEX idx_bark_movements_received_on_movement_id
+			ON bark_movements_received_on (movement_id);
