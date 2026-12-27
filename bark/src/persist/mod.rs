@@ -746,6 +746,20 @@ pub trait BarkPersister: Send + Sync + 'static {
 		payout_state: ExpiryPayoutState,
 	) -> anyhow::Result<WalletVtxo>;
 
+	/// List the VTXOs whose expiry payout the server last reported pending,
+	/// whatever their state.
+	///
+	/// The default implementation loads every VTXO; backends that can filter
+	/// in a query should.
+	///
+	/// Errors:
+	/// - Returns an error if the underlying query fails.
+	async fn get_vtxos_with_pending_expiry_payout(&self) -> anyhow::Result<Vec<WalletVtxo>> {
+		Ok(self.get_all_vtxos().await?.into_iter()
+			.filter(|v| v.expiry_payout_state == Some(ExpiryPayoutState::Pending))
+			.collect())
+	}
+
 	/// Release `holder`'s lock on the given vtxo, transitioning it to
 	/// [VtxoState::Spendable]. `holder` must match the value passed at
 	/// lock time (including `None` for locks taken without a holder).
