@@ -141,3 +141,8 @@ tracing-opentelemetry = "0.31.0"
 tracing-subscriber = { version = "0.3.22", features = [ "std", "registry", "ansi", "fmt", "json", "env-filter" ] }
 tracing-attributes = "0.1.31"
 
+# bdk_core 0.6.4 with the checkpoint skip pointers of bitcoindevkit/bdk#2048, which no 0.6
+# release has. Without them a wallet that is given every block looks a block up by walking back
+# from the tip, once per confirmed tx, every time it lists its txs or coins.
+[patch.crates-io]
+bdk_core = { path = "vendor/bdk_core" }
