@@ -11,6 +11,7 @@
 mod convert;
 mod expiry_payout;
 mod migrations;
+mod movement_index;
 mod query;
 mod refresh_proof;
 mod timestamp;

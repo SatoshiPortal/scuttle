@@ -94,7 +94,7 @@ use m0043_index_vtxo_state::Migration0043;
 use m0044_board::Migration0044;
 use m0045_htlc_preimage::Migration0045;
 
-use super::{expiry_payout, refresh_proof};
+use super::{expiry_payout, movement_index, refresh_proof};
 
 pub struct MigrationContext {}
 
@@ -159,6 +159,7 @@ impl MigrationContext {
 		self.try_migration(conn, &Migration0045{})?;
 		refresh_proof::create_table(conn)?;
 		expiry_payout::create_tables(conn)?;
+		movement_index::create_indexes(conn)?;
 
 		Ok(())
 	}
@@ -315,6 +316,15 @@ mod test {
 		migs.do_all_migrations(&mut conn).unwrap();
 		assert_current_version(&conn, 45).unwrap();
 		assert!(table_exists(&conn, "bark_refresh_proof").unwrap());
+
+		// The movement destination indexes are created with every open, and
+		// the view uses them.
+		migs.do_all_migrations(&mut conn).unwrap();
+		let plan = conn.prepare("EXPLAIN QUERY PLAN SELECT * FROM bark_movements_view").unwrap()
+			.query_map([], |row| row.get::<_, String>(3)).unwrap()
+			.collect::<Result<Vec<_>, _>>().unwrap().join("\n");
+		assert!(plan.contains("idx_bark_movements_sent_to_movement_id"), "{}", plan);
+		assert!(plan.contains("idx_bark_movements_received_on_movement_id"), "{}", plan);
 
 		assert!(table_exists(&conn, "bark_vtxo").unwrap());
 		assert!(table_exists(&conn, "bark_vtxo_state").unwrap());
