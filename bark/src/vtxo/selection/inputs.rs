@@ -20,10 +20,21 @@ pub type FeeAmount = Amount;
 /// before we give up on the fee converging.
 const MAX_FEE_ITERATIONS: usize = 100;
 
+/// The order in which a selection goes through its candidates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputOrder {
+	/// The VTXOs closest to their expiry first.
+	#[default]
+	SoonestExpiring,
+	/// The VTXOs furthest from their expiry first.
+	LatestExpiring,
+}
+
 /// Parameters controlling which VTXOs may be selected as inputs for a payment.
 ///
-/// Builder pattern is used. By default there is no limit on the number of inputs and no
-/// VTXOs are excluded.
+/// Builder pattern is used. By default there is no limit on the number of inputs, no
+/// VTXOs are excluded and the VTXOs closest to their expiry are selected first.
 ///
 /// ```
 /// use bitcoin::Amount;
@@ -49,6 +60,8 @@ pub struct InputSelection<F = ()> {
 	pub max_exit_depth: Option<u16>,
 	/// Never select vtxos with an expiry height at or below this height.
 	pub expires_after: Option<BlockHeight>,
+	/// Which vtxos to select first.
+	pub order: InputOrder,
 
 	fee_scheme: F,
 }
@@ -76,6 +89,12 @@ impl<F> InputSelection<F> {
 	/// being expired; such vtxos have to wait for a refresh.
 	pub fn expires_after(mut self, height: BlockHeight) -> Self {
 		self.expires_after = Some(height);
+		self
+	}
+
+	/// Select vtxos in the given order.
+	pub fn order(mut self, order: InputOrder) -> Self {
+		self.order = order;
 		self
 	}
 
@@ -114,15 +133,16 @@ impl InputSelection {
 			exclude: self.exclude,
 			max_exit_depth: self.max_exit_depth,
 			expires_after: self.expires_after,
+			order: self.order,
 			fee_scheme: FeeScheme { tip, calc_fee },
 		}
 	}
 
 	/// Select VTXOs from the given candidates to cover the provided amount.
 	///
-	/// Candidates are selected soonest-expiring-first; see `InputScanner::cover_amount` for
-	/// how the input limit affects this. The selection is returned
-	/// soonest-expiring-first.
+	/// Candidates are selected in the selection's [InputOrder]; see
+	/// `InputScanner::cover_amount` for how the input limit affects this. The selection
+	/// is returned in that order.
 	///
 	/// Returns an error if the amount cannot be reached.
 	pub fn select(
@@ -143,9 +163,9 @@ where
 	/// Select VTXOs from the given candidates to cover the provided amount plus the fee
 	/// computed by the configured [InputSelection::fee_scheme].
 	///
-	/// Candidates are selected soonest-expiring-first; see `InputScanner::cover_amount`
-	/// for how the input limit affects this. The selection is returned
-	/// soonest-expiring-first.
+	/// Candidates are selected in the selection's [InputOrder]; see
+	/// `InputScanner::cover_amount` for how the input limit affects this. The selection
+	/// is returned in that order.
 	///
 	/// Returns a collection of VTXOs capable of covering the desired amount as well as the
 	/// calculated fee.
@@ -204,13 +224,13 @@ impl<F> fmt::Debug for FeeScheme<F> {
 
 /// A resumable scan over selection candidates.
 ///
-/// Construction applies the [InputSelection] exclusions and sorts the candidates
-/// soonest-expiring-first, deepest exit depth first on equal expiry.
+/// Construction applies the [InputSelection] exclusions and sorts the candidates in
+/// its [InputOrder], deepest exit depth first on equal expiry.
 /// [InputScanner::cover_amount] then advances the scan; it may be
 /// called repeatedly as long as the requested amounts never shrink, which lets the
 /// fee-convergence loop grow an earlier selection instead of restarting it.
 struct InputScanner {
-	/// Eligible candidates, sorted soonest-expiring-first, deepest-first on ties.
+	/// Eligible candidates, sorted in the selection's order, deepest-first on ties.
 	candidates: Vec<WalletVtxo>,
 	/// Index into `candidates` of the next candidate to consider.
 	cursor: usize,
@@ -223,13 +243,12 @@ struct InputScanner {
 }
 
 impl InputScanner {
-	/// Takes ownership of the given candidates vector and sorts it soonest-expiring-first,
-	/// ready for [InputScanner::cover_amount].
+	/// Takes ownership of the given candidates vector and sorts it in the selection's
+	/// [InputOrder], ready for [InputScanner::cover_amount].
 	///
 	/// On equal expiry (arkoor descendants of one root all share its expiry) the
-	/// deepest candidates sort first, for the same reason we spend
-	/// soonest-expiring first: spend what needs a refresh soonest. It also keeps
-	/// the depth concentrated in a few VTXOs, so reaching `max_exit_depth` only
+	/// deepest candidates sort first: spend what needs a refresh soonest. It also
+	/// keeps the depth concentrated in a few VTXOs, so reaching `max_exit_depth` only
 	/// strands those and leaves their shallower siblings spendable.
 	fn new<F>(selection: &InputSelection<F>, mut candidates: Vec<WalletVtxo>) -> InputScanner {
 		candidates.retain(|v| {
@@ -237,7 +256,14 @@ impl InputScanner {
 				&& selection.max_exit_depth.is_none_or(|max| v.exit_depth < max)
 				&& selection.expires_after.is_none_or(|h| v.expiry_height() > h)
 		});
-		candidates.sort_by_key(|v| (v.expiry_height(), cmp::Reverse(v.exit_depth)));
+		match selection.order {
+			InputOrder::SoonestExpiring => candidates.sort_by_key(|v| {
+				(v.expiry_height(), cmp::Reverse(v.exit_depth))
+			}),
+			InputOrder::LatestExpiring => candidates.sort_by_key(|v| {
+				(cmp::Reverse(v.expiry_height()), cmp::Reverse(v.exit_depth))
+			}),
+		}
 
 		let max_inputs = selection.max_inputs.unwrap_or(usize::MAX);
 		let capacity = max_inputs.min(candidates.len());
@@ -253,9 +279,9 @@ impl InputScanner {
 	/// Advances the scan until the selection covers `amount`, at which point the
 	/// selection totals at least `amount` using at most `max_inputs` VTXOs.
 	///
-	/// Candidates are accepted soonest-expiring-first. Once the input limit is reached, a
+	/// Candidates are accepted in sorted order. Once the input limit is reached, a
 	/// candidate can only enter the selection by replacing the smallest selected VTXO
-	/// (the latest-expiring one on equal amounts, so that soon-expiring VTXOs stay
+	/// (the last one in sorted order on equal amounts, so that the first ones stay
 	/// selected). A replaced or skipped candidate can never become useful again — the
 	/// selection always holds the largest VTXOs seen so far — so later calls with larger
 	/// amounts can safely resume where the scan left off.
@@ -294,12 +320,12 @@ impl InputScanner {
 	}
 
 	/// Returns the position in `selected` of the VTXO that a new candidate of the given
-	/// amount should replace: the smallest selected VTXO, preferring the latest-expiring
-	/// one on equal amounts. Returns `None` if the candidate doesn't improve the
+	/// amount should replace: the smallest selected VTXO, preferring the last one in
+	/// sorted order on equal amounts. Returns `None` if the candidate doesn't improve the
 	/// selection, i.e. it is no larger than the current minimum.
 	fn position_to_replace(&self, candidate_amount: Amount) -> Option<usize> {
-		// Candidates are sorted by expiry, so on equal amounts the highest index
-		// expires last and is the preferred one to replace.
+		// On equal amounts the highest index comes last in sorted order and is the
+		// preferred one to replace.
 		let (pos, &idx) = self.selected.iter().enumerate()
 			.min_by_key(|&(_, &idx)| (self.candidates[idx].amount(), cmp::Reverse(idx)))?;
 
@@ -323,7 +349,7 @@ impl InputScanner {
 		}
 	}
 
-	/// Consumes the scan, returning the selected VTXOs soonest-expiring-first.
+	/// Consumes the scan, returning the selected VTXOs in sorted order.
 	fn into_selected(self) -> Vec<WalletVtxo> {
 		let InputScanner { candidates, mut selected, .. } = self;
 		selected.sort();
@@ -496,6 +522,62 @@ mod test {
 		// Of the two equal-amount VTXOs, the soonest-expiring one stays selected.
 		assert_eq!(amounts(&selected), [10_000, 30_000]);
 		assert_eq!(selected[0].id(), soonest_id);
+	}
+
+	#[test]
+	fn latest_expiring_order_covers_latest_expiring_first() {
+		// Deliberately not in expiry order.
+		let vtxos = vec![
+			dummy_wallet_vtxo(20_000, 200),
+			dummy_wallet_vtxo(30_000, 300),
+			dummy_wallet_vtxo(10_000, 100),
+		];
+		let selection = InputSelection::new().order(InputOrder::LatestExpiring);
+
+		let selected = selection.select(vtxos.clone(), Amount::from_sat(25_000)).unwrap();
+		assert_eq!(amounts(&selected), [30_000]);
+
+		let selected = selection.select(vtxos.clone(), Amount::from_sat(60_000)).unwrap();
+		assert_eq!(amounts(&selected), [30_000, 20_000, 10_000]);
+
+		// The fee scheme keeps the order.
+		let (selected, _) = selection
+			.fee_scheme(BlockHeight::ZERO, |_, _| Ok(Amount::from_sat(500)))
+			.select(vtxos, Amount::from_sat(29_800)).unwrap();
+		assert_eq!(amounts(&selected), [30_000, 20_000]);
+	}
+
+	#[test]
+	fn latest_expiring_order_evicts_soonest_expiring_on_equal_amounts() {
+		let latest = dummy_wallet_vtxo(10_000, 300);
+		let latest_id = latest.id();
+		let vtxos = vec![
+			latest,
+			dummy_wallet_vtxo(10_000, 200),
+			dummy_wallet_vtxo(30_000, 100),
+		];
+
+		let selected = InputSelection::new().order(InputOrder::LatestExpiring)
+			.max_inputs(2)
+			.select(vtxos, Amount::from_sat(40_000)).unwrap();
+
+		// Of the two equal-amount VTXOs, the latest-expiring one stays selected.
+		assert_eq!(amounts(&selected), [10_000, 30_000]);
+		assert_eq!(selected[0].id(), latest_id);
+	}
+
+	#[test]
+	fn latest_expiring_order_covers_deepest_first_on_equal_expiry() {
+		let mut shallow = dummy_wallet_vtxo(10_000, 300);
+		shallow.exit_depth = 2;
+		let mut deep = dummy_wallet_vtxo(20_000, 300);
+		deep.exit_depth = 6;
+
+		let selected = InputSelection::new().order(InputOrder::LatestExpiring)
+			.select(vec![dummy_wallet_vtxo(30_000, 100), shallow, deep], Amount::from_sat(25_000))
+			.unwrap();
+
+		assert_eq!(amounts(&selected), [20_000, 10_000]);
 	}
 
 	#[test]

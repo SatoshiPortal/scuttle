@@ -735,6 +735,7 @@ impl TestContext {
 			offboard_required_confirmations: constants::OFFBOARD_CONFIRMATIONS.try_into().unwrap(),
 			offboard_lost_tx_grace_period_secs: 3600,
 			change_vtxo_split_factor: 2,
+			arkoor_input_order: bark::vtxo::selection::InputOrder::SoonestExpiring,
 			vtxo_key_gap_limit: bark::DEFAULT_VTXO_KEY_GAP_LIMIT,
 			cosigner_strategy: ark::cosigner::CosignerStrategy::Unrestricted,
 			daemon: bark::DaemonConfig {

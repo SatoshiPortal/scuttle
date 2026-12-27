@@ -272,6 +272,7 @@ pub(crate) async fn start_arkoor_send(
 	let tip = wallet.inner.chain.tip().await?;
 	let inputs = wallet.spend_input_selection().await?
 		.expires_after(tip)
+		.order(wallet.config().arkoor_input_order)
 		.select(wallet.spendable_vtxos().await?, amount)?;
 	let input_vtxo_ids = inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
 

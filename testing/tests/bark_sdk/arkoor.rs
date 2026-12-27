@@ -12,6 +12,7 @@ use ark::address::VtxoDelivery;
 use bark::Wallet;
 use bark::movement::MovementStatus;
 use bark::vtxo::VtxoState;
+use bark::vtxo::selection::InputOrder;
 
 use ark_testing::{TestContext, btc, sat};
 use ark_testing::balance::assert_balance_consistent;
@@ -140,6 +141,29 @@ async fn send_returns_its_movement_id() {
 		sent.push(destination_vtxos);
 	}
 	assert_ne!(sent[0], sent[1]);
+}
+
+/// With the `latest-expiring` input order, a send spends the VTXO furthest
+/// from its expiry and leaves the one closest to it.
+#[tokio::test]
+async fn send_spends_latest_expiring_vtxo_first() {
+	let ctx = TestContext::new("bark_sdk/send_spends_latest_expiring_vtxo_first").await;
+	let srv = ctx.captaind("server").create().await;
+
+	let sender = ctx.bark_sdk("bark", &srv)
+		.cfg(|c| c.arkoor_input_order = InputOrder::LatestExpiring)
+		.funded(sat(1_000_000))
+		.create().await;
+	let soonest = ctx.board(&sender, &[sat(400_000)]).await.remove(0);
+	let latest = ctx.board(&sender, &[sat(400_000)]).await.remove(0);
+	assert!(soonest.expiry_height() < latest.expiry_height());
+
+	let receiver = ctx.bark_sdk("bark2", &srv).create().await;
+	let address = receiver.new_address().await.expect("new address");
+	sender.send_arkoor_payment(&address, sat(10_000)).await.expect("send");
+
+	assert_eq!(sender.get_vtxo_by_id(soonest.id()).await.unwrap().state, VtxoState::Spendable);
+	assert_eq!(sender.get_vtxo_by_id(latest.id()).await.unwrap().state, VtxoState::Spent);
 }
 
 /// Refuses VTXO registrations while set, as the server refuses a chain spending an exited input.
