@@ -10,6 +10,7 @@ use bitcoin_ext::BlockDelta;
 
 use crate::chain::ChainSourceSpec;
 use crate::secret::Secret;
+use crate::vtxo::selection::InputOrder;
 
 
 /// Networks bark can be used on
@@ -434,6 +435,22 @@ pub struct Config {
 	/// Default: 2
 	pub change_vtxo_split_factor: u8,
 
+	/// Which VTXOs Bark spends first in an arkoor payment.
+	///
+	/// With `soonest-expiring`, Bark spends the VTXOs closest to their
+	/// expiry, so that few are left to refresh. With `latest-expiring`, it
+	/// spends the VTXOs furthest from their expiry and keeps the others.
+	/// Use this in a wallet that receives more than it sends and offboards
+	/// the rest: the server can charge less for a VTXO close to its expiry,
+	/// and the recipients get the VTXOs with the most time left.
+	///
+	/// Lightning and on-chain payments spend the VTXOs closest to their
+	/// expiry first in either case.
+	///
+	/// Default: `soonest-expiring`
+	#[serde(default)]
+	pub arkoor_input_order: InputOrder,
+
 	/// How many unused keys in a row Bark checks before it stops a search
 	/// for your VTXOs.
 	///
@@ -506,6 +523,7 @@ impl Config {
 			offboard_required_confirmations: BlockDelta::new(2),
 			offboard_lost_tx_grace_period_secs: 3600,
 			change_vtxo_split_factor: 2,
+			arkoor_input_order: InputOrder::SoonestExpiring,
 			vtxo_key_gap_limit: DEFAULT_VTXO_KEY_GAP_LIMIT,
 			cosigner_strategy: CosignerStrategy::Unrestricted,
 			daemon: DaemonConfig::default(),
@@ -809,6 +827,31 @@ mod test {
 		cfg.check_refresh_schedule().expect_err("a margin below the minimum");
 		cfg.vtxo_refresh_schedule_margin = BlockDelta::new(216);
 		cfg.check_refresh_schedule().expect_err("a margin as wide as the threshold");
+	}
+
+	#[test]
+	fn arkoor_input_order_loads_from_the_config_file() {
+		let config = Config::load_str(Network::Regtest, "\
+			server_address = \"http://127.0.0.1:3535\"\n\
+		").expect("a config without the order should load");
+		assert_eq!(config.arkoor_input_order, InputOrder::SoonestExpiring,
+			"a missing order should fall back to the default");
+
+		for (value, order) in [
+			("soonest-expiring", InputOrder::SoonestExpiring),
+			("latest-expiring", InputOrder::LatestExpiring),
+		] {
+			let config = Config::load_str(Network::Regtest, &format!("\
+				server_address = \"http://127.0.0.1:3535\"\n\
+				arkoor_input_order = \"{value}\"\n\
+			")).unwrap_or_else(|e| panic!("{value}: {e:#}"));
+			assert_eq!(config.arkoor_input_order, order);
+		}
+
+		Config::load_str(Network::Regtest, "\
+			server_address = \"http://127.0.0.1:3535\"\n\
+			arkoor_input_order = \"largest\"\n\
+		").expect_err("an unknown order should be refused");
 	}
 
 	#[test]

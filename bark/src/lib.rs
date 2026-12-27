@@ -2874,12 +2874,15 @@ impl Wallet {
 		self.skip_expired_inputs(selection).await
 	}
 
-	/// Select any spendable VTXOs to cover the provided amount.
+	/// Select any spendable VTXOs to cover the provided amount of an arkoor
+	/// payment.
 	async fn select_any_vtxos_to_cover(
 		&self,
 		amount: Amount,
 	) -> anyhow::Result<Vec<WalletVtxo>> {
-		self.spend_input_selection().await?.select(self.spendable_vtxos().await?, amount)
+		self.spend_input_selection().await?
+			.order(self.inner.config.arkoor_input_order)
+			.select(self.spendable_vtxos().await?, amount)
 	}
 
 	/// Determines which VTXOs to use for a fee-paying transaction where the fee is added on top of
