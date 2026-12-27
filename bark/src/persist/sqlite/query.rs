@@ -28,7 +28,7 @@ use crate::persist::models::{
 use crate::persist::sqlite::convert::{row_to_movement, row_to_wallet_vtxo, rows_to_wallet_vtxos};
 use crate::persist::sqlite::expiry_payout;
 use crate::round::RoundState;
-use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
+use crate::vtxo::{ExpiryPayoutState, VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
 
 /// Set read-only properties for the wallet
 ///
@@ -419,6 +419,21 @@ const VTXO_VIEW_COLUMNS: &str =
 	"raw_bare, exit_depth, exit_tx_weight, state, registered,
 	(SELECT status FROM expiry_payout_vtxo f WHERE f.vtxo_id = vtxo_view.id) AS expiry_payout_state";
 
+/// The rows of `vtxo_view` for the VTXOs whose id `ids_query` selects, as a
+/// source to select [VTXO_VIEW_COLUMNS] from.
+///
+/// `vtxo_view` finds the latest state of every VTXO before it filters on an
+/// id list. This finds the latest state of the listed VTXOs only.
+fn vtxo_view_of(ids_query: &str) -> String {
+	format!(
+		"(SELECT v.id, v.raw_bare, v.exit_depth, v.exit_tx_weight, v.registered, vs.state
+		FROM bark_vtxo AS v
+		JOIN bark_vtxo_state AS vs
+			ON vs.id = (SELECT MAX(id) FROM bark_vtxo_state WHERE vtxo_id = v.id)
+		WHERE v.id IN ({ids_query})) AS vtxo_view",
+	)
+}
+
 pub fn get_wallet_vtxo_by_id(
 	conn: &Connection,
 	id: VtxoId
@@ -449,8 +464,8 @@ pub fn get_wallet_vtxos_by_ids(
 	}
 
 	let query = format!(
-		"SELECT {VTXO_VIEW_COLUMNS} FROM vtxo_view
-		WHERE id IN (SELECT atom FROM json_each(?))",
+		"SELECT {VTXO_VIEW_COLUMNS} FROM {}",
+		vtxo_view_of("SELECT atom FROM json_each(?1)"),
 	);
 	let mut statement = conn.prepare(&query)?;
 
@@ -471,6 +486,22 @@ pub fn get_wallet_vtxos_by_ids(
 		}
 	}
 	Ok(out)
+}
+
+/// Fetch the VTXOs whose expiry payout is in `payout_state`, whatever
+/// their own state.
+pub fn get_vtxos_by_expiry_payout_state(
+	conn: &Connection,
+	payout_state: ExpiryPayoutState,
+) -> anyhow::Result<Vec<WalletVtxo>> {
+	let query = format!(
+		"SELECT {VTXO_VIEW_COLUMNS} FROM {}",
+		vtxo_view_of("SELECT vtxo_id FROM expiry_payout_vtxo WHERE status = ?1"),
+	);
+	let mut statement = conn.prepare(&query)?;
+	let rows = statement.query([payout_state.as_str()])?;
+
+	rows_to_wallet_vtxos(rows)
 }
 
 pub fn get_all_vtxos(conn: &Connection) -> anyhow::Result<Vec<WalletVtxo>> {
@@ -704,6 +735,18 @@ pub fn release_vtxo_lock(
 	Ok(())
 }
 
+/// The ids of the vtxos that are not marked `registered` and not in the
+/// state bound to the first parameter.
+///
+/// The cross join has the state checked first. `registered` is stored
+/// behind the VTXO's genesis, so reading it for every spent VTXO would read
+/// most of the database.
+const UNREGISTERED_VTXO_IDS: &str =
+	"SELECT v.id
+	FROM most_recent_vtxo_state AS vs
+	CROSS JOIN bark_vtxo AS v ON v.id = vs.vtxo_id
+	WHERE vs.state_kind != ?1 AND v.registered = 0";
+
 /// Set the `registered` flag on the given vtxos, recording that their
 /// recovery state (mailbox ID post + signed transaction chain) has been
 /// asserted with the server. The flag only moves from unset to set.
@@ -727,9 +770,7 @@ pub fn mark_vtxos_registered(
 pub fn get_unregistered_vtxo_ids(
 	conn: &Connection,
 ) -> anyhow::Result<Vec<VtxoId>> {
-	let mut statement = conn.prepare(
-		"SELECT id FROM vtxo_view WHERE registered = 0 AND state_kind != ?",
-	)?;
+	let mut statement = conn.prepare(UNREGISTERED_VTXO_IDS)?;
 	let mut rows = statement.query([VtxoStateKind::Spent.as_str()])?;
 
 	let mut ids = Vec::new();
@@ -1498,6 +1539,50 @@ mod test {
 		let mut expected = vec![spendable.id(), locked.id(), exited.id()];
 		expected.sort();
 		assert_eq!(ids, expected);
+	}
+
+	/// The plan of a query, one step per line.
+	fn query_plan(conn: &Connection, query: &str) -> String {
+		conn.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap()
+			.query_map(["[]"], |row| row.get::<_, String>(3)).unwrap()
+			.collect::<Result<Vec<_>, _>>().unwrap()
+			.join("\n")
+	}
+
+	#[test]
+	fn test_vtxo_lookups_by_id_scan_nothing() {
+		let (_, mut conn) = in_memory_db();
+		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
+
+		for ids_query in [
+			"SELECT atom FROM json_each(?1)",
+			"SELECT vtxo_id FROM expiry_payout_vtxo WHERE status = ?1",
+		] {
+			let query = format!("SELECT {VTXO_VIEW_COLUMNS} FROM {}", vtxo_view_of(ids_query));
+			let plan = query_plan(&conn, &query);
+			let scans = plan.lines()
+				.filter(|step| step.starts_with("SCAN"))
+				.filter(|step| !step.contains("json_each") && !step.contains("expiry_payout_vtxo"))
+				.collect::<Vec<_>>();
+			assert!(scans.is_empty(), "{}", plan);
+		}
+
+		// The same lookup through the view reads the state history of every vtxo.
+		let query = format!(
+			"SELECT {VTXO_VIEW_COLUMNS} FROM vtxo_view WHERE id IN (SELECT atom FROM json_each(?1))",
+		);
+		assert!(query_plan(&conn, &query).contains("SCAN bark_vtxo_state"));
+	}
+
+	#[test]
+	fn test_unregistered_vtxo_ids_checks_state_first() {
+		let (_, mut conn) = in_memory_db();
+		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
+
+		let plan = query_plan(&conn, UNREGISTERED_VTXO_IDS);
+		let state = plan.find("SEARCH vs ").expect(&plan);
+		let vtxo = plan.find("SEARCH v ").expect(&plan);
+		assert!(state < vtxo, "{}", plan);
 	}
 
 	#[test]

@@ -499,6 +499,20 @@ pub async fn test_vtxo_state_transition_ok(db: &impl BarkPersister) {
 		.update_vtxo_state_checked(vtxo.id(), VtxoState::Spent, VtxoStateKind::UNSPENT_STATES)
 		.await.expect("update_vtxo_state_checked");
 	assert_eq!(updated.state, VtxoState::Spent, "the new state is persisted");
+
+	// Every way to read the vtxo gives its latest state.
+	let other = &VTXO_VECTORS.board_vtxo;
+	db.store_vtxos(&[(other, &VtxoState::Spendable)]).await.expect("store_vtxos");
+	db.update_vtxo_state_checked(other.id(), VtxoState::Locked { holder: None }, &[VtxoStateKind::Spendable])
+		.await.expect("update_vtxo_state_checked");
+	let by_ids = db.get_wallet_vtxos(&[other.id(), vtxo.id()]).await.expect("get_wallet_vtxos");
+	assert_eq!(by_ids.iter().map(|v| v.state.clone()).collect::<Vec<_>>(),
+		vec![VtxoState::Locked { holder: None }, VtxoState::Spent]);
+	assert_eq!(by_ids[1], updated);
+	assert_eq!(by_ids[0], db.get_wallet_vtxo(other.id()).await.expect("get_wallet_vtxo").expect("stored"));
+	let mut all = db.get_all_vtxos().await.expect("get_all_vtxos");
+	all.sort_by_key(|v| v.id() != other.id());
+	assert_eq!(all, by_ids);
 }
 
 /// Repeating a transition that already took effect must be an accepted no-op,
@@ -593,11 +607,21 @@ pub async fn test_vtxo_expiry_payout_state(db: &impl BarkPersister) {
 	db.store_vtxos(&[(vtxo, &VtxoState::Spendable)]).await.unwrap();
 	assert_eq!(db.get_wallet_vtxo(vtxo.id()).await.unwrap().unwrap().expiry_payout_state, None);
 
+	assert_eq!(db.get_vtxos_with_pending_expiry_payout().await.unwrap(), vec![]);
+
 	let pending = db.set_vtxo_expiry_payout_state(vtxo.id(), ExpiryPayoutState::Pending).await.unwrap();
 	assert_eq!(pending.state, VtxoState::Spent);
 	assert_eq!(pending.expiry_payout_state, Some(ExpiryPayoutState::Pending));
+	// A VTXO with another payout state or none is not listed.
+	let other = &VTXO_VECTORS.round1_vtxo;
+	db.store_vtxos(&[(other, &VtxoState::Spendable)]).await.unwrap();
+	assert_eq!(db.get_vtxos_with_pending_expiry_payout().await.unwrap(), vec![pending.clone()]);
+	db.set_vtxo_expiry_payout_state(other.id(), ExpiryPayoutState::Forfeited).await.unwrap();
+	assert_eq!(db.get_vtxos_with_pending_expiry_payout().await.unwrap(), vec![pending]);
+	db.remove_vtxo(other.id()).await.unwrap();
 
 	db.set_vtxo_expiry_payout_state(vtxo.id(), ExpiryPayoutState::Paid).await.unwrap();
+	assert_eq!(db.get_vtxos_with_pending_expiry_payout().await.unwrap(), vec![]);
 	let all = db.get_all_vtxos().await.unwrap();
 	assert_eq!(all.len(), 1);
 	assert_eq!(all[0].expiry_payout_state, Some(ExpiryPayoutState::Paid));

@@ -371,6 +371,11 @@ impl BarkPersister for SqliteClient {
 		Ok(vtxo)
 	}
 
+	async fn get_vtxos_with_pending_expiry_payout(&self) -> anyhow::Result<Vec<WalletVtxo>> {
+		let conn = self.connect()?;
+		query::get_vtxos_by_expiry_payout_state(&conn, ExpiryPayoutState::Pending)
+	}
+
 	async fn get_last_vtxo_key_index(&self) -> anyhow::Result<Option<u32>> {
 		let conn = self.connect()?;
 		query::get_last_vtxo_key_index(&conn)

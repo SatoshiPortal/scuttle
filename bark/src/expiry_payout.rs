@@ -603,19 +603,28 @@ impl Wallet {
 
 		let tip = self.chain().tip().await?;
 		let mut candidates = Vec::new();
-		for vtxo in self.inner.db.get_all_vtxos().await? {
+		// A locked round output and a held expired VTXO are unspent, and a
+		// VTXO with a pending payout can be in any state. A wallet keeps
+		// its spent VTXOs, so reading all of them here grows with its age.
+		let unspent = self.inner.db.get_vtxos_by_state(VtxoStateKind::UNSPENT_STATES).await?;
+		let unspent_ids = unspent.iter().map(|v| v.id()).collect::<HashSet<_>>();
+		for vtxo in unspent {
 			if vtxo.state == (VtxoState::Locked { holder: Some(VtxoLockHolder::RoundPayoutCheck) }) {
 				if let Err(e) = self.release_round_output(&vtxo.vtxo).await {
 					warn!("Round output {} stays locked until the server reports its owner \
 						mailbox: {:#}", vtxo.id(), e);
 				}
 			}
-			let held = vtxo.expiry_height() <= tip
-				&& VtxoStateKind::UNSPENT_STATES.contains(&vtxo.state.kind());
-			if held || vtxo.expiry_payout_state == Some(ExpiryPayoutState::Pending) {
+			if vtxo.expiry_height() <= tip
+				|| vtxo.expiry_payout_state == Some(ExpiryPayoutState::Pending)
+			{
 				candidates.push(vtxo);
 			}
 		}
+		candidates.extend(
+			self.inner.db.get_vtxos_with_pending_expiry_payout().await?.into_iter()
+				.filter(|v| !unspent_ids.contains(&v.id())),
+		);
 		if !candidates.is_empty() {
 			// Do not mark plain server-spent inputs of a pending round as Spent
 			// before the round itself syncs, or RoundState::sync can misread a
