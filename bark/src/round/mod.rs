@@ -3332,6 +3332,166 @@ mod test {
 		}));
 	}
 
+	/// The tip of [wallet_with_tip].
+	#[cfg(feature = "sqlite")]
+	const TIP: BlockHeight = BlockHeight::new(1000);
+
+	/// An offline wallet, except that its chain source reports [TIP].
+	#[cfg(feature = "sqlite")]
+	async fn wallet_with_tip() -> (Wallet, rusqlite::Connection) {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		tokio::spawn(async move {
+			while let Ok((mut socket, _)) = listener.accept().await {
+				let mut buf = [0; 4096];
+				let Ok(n) = socket.read(&mut buf).await else { continue };
+				let body = if buf[..n].starts_with(b"GET /blocks/tip/height") {
+					TIP.to_string()
+				} else {
+					"00".repeat(32)
+				};
+				let _ = socket.write_all(format!(
+					"HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+					body.len(), body,
+				).as_bytes()).await;
+			}
+		});
+
+		let network = bitcoin::Network::Regtest;
+		let chain = crate::chain::CachedChainSource::esplora_for_test(network, &url);
+		let locks = Box::new(crate::lock_manager::memory::MemoryLockManager::new());
+		Wallet::for_test_with_chain(network, Arc::new(chain), locks).await
+	}
+
+	/// Store a pending delegated participation that spends `input`.
+	#[cfg(feature = "sqlite")]
+	async fn store_delegated(
+		wallet: &Wallet,
+		input: &Vtxo<Full>,
+		scheduled_height: Option<BlockHeight>,
+	) -> RoundStateId {
+		let participation = RoundParticipation {
+			inputs: vec![input.clone()],
+			outputs: vec![],
+			unblinded_mailbox_id: None,
+			cosigner_strategy: CosignerStrategy::Unrestricted,
+		};
+		let unlock_hash = UnlockHash::hash(&rand::random::<UnlockPreimage>());
+		let state = RoundState::new_delegated(participation, unlock_hash, scheduled_height, None);
+		wallet.inner.db.store_round_state(&state).await.unwrap()
+	}
+
+	/// The ids of the waiting and of the loaded pending round states.
+	#[cfg(feature = "sqlite")]
+	async fn split_ids(wallet: &Wallet) -> (Vec<RoundStateId>, Vec<RoundStateId>) {
+		let split = wallet.split_pending_round_states().await.unwrap();
+		(
+			split.waiting.iter().map(|(id, _)| *id).collect(),
+			split.loaded.iter().map(|s| s.id()).collect(),
+		)
+	}
+
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn only_scheduled_refreshes_before_their_margin_wait() {
+		let (wallet, _conn) = wallet_with_tip().await;
+		let input = &ark::test_util::VTXO_VECTORS.board_vtxo;
+		let margin = TIP + wallet.config().vtxo_refresh_schedule_margin;
+		let due = store_delegated(&wallet, input, Some(margin)).await;
+		let waiting = store_delegated(&wallet, input, Some(margin + BlockDelta::new(1))).await;
+		let next_round = store_delegated(&wallet, input, None).await;
+
+		assert_eq!(split_ids(&wallet).await, (vec![], vec![due, waiting, next_round]),
+			"each is loaded the first time");
+		assert_eq!(split_ids(&wallet).await, (vec![waiting], vec![due, next_round]));
+
+		// A removed one is not reported as waiting.
+		let stored = wallet.lock_wait_round_state(waiting).await.unwrap().unwrap();
+		wallet.inner.db.remove_round_state(&stored).await.unwrap();
+		assert_eq!(split_ids(&wallet).await, (vec![], vec![due, next_round]));
+	}
+
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn every_scheduled_refresh_is_loaded_without_a_tip() {
+		let (wallet, _conn) = Wallet::offline_for_test().await;
+		let input = &ark::test_util::VTXO_VECTORS.board_vtxo;
+		let id = store_delegated(&wallet, input, Some(BlockHeight::new(100_000))).await;
+
+		for _ in 0..2 {
+			assert_eq!(split_ids(&wallet).await, (vec![], vec![id]));
+		}
+	}
+
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn syncs_and_round_events_do_not_read_a_waiting_refresh() {
+		let (wallet, conn) = wallet_with_tip().await;
+		let input = &ark::test_util::VTXO_VECTORS.board_vtxo;
+		wallet.inner.db.store_vtxos(&[(input, &VtxoState::Spendable)]).await.unwrap();
+		let id = store_delegated(&wallet, input, Some(TIP + BlockDelta::new(500))).await;
+		assert_eq!(split_ids(&wallet).await, (vec![], vec![id]));
+
+		// Reading the stored state fails from here on.
+		conn.execute("UPDATE bark_round_state SET state = x'00'", []).unwrap();
+		assert!(wallet.pending_round_states().await.is_err(), "the stored state is unreadable");
+
+		let statuses = wallet.sync_pending_rounds().await.expect("sync");
+		assert_eq!(statuses.len(), 1);
+		assert!(matches!(statuses[&id], RoundStatus::Pending));
+
+		let event = RoundEvent::Finished(RoundFinished {
+			round_seq: RoundSeq::new(1),
+			attempt_seq: 0,
+			cosign_sigs: vec![],
+			signed_round_tx: Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: bitcoin::absolute::LockTime::ZERO,
+				input: vec![],
+				output: vec![],
+			},
+		});
+		wallet.progress_pending_rounds(Some(&event)).await.expect("round event");
+	}
+
+	#[cfg(feature = "sqlite")]
+	#[tokio::test]
+	async fn a_waiting_refresh_is_synced_once_an_input_changes() {
+		use ark::test_util::VTXO_VECTORS;
+		use crate::vtxo::ExpiryPayoutState;
+
+		let (wallet, _conn) = wallet_with_tip().await;
+		let db = &wallet.inner.db;
+		let height = Some(TIP + BlockDelta::new(500));
+		let [locked, spent, removed, paid_out] = [
+			&VTXO_VECTORS.board_vtxo, &VTXO_VECTORS.arkoor_htlc_out_vtxo,
+			&VTXO_VECTORS.round1_vtxo, &VTXO_VECTORS.round2_vtxo,
+		];
+		let mut ids = Vec::new();
+		for input in [locked, spent, removed, paid_out] {
+			db.store_vtxos(&[(input, &VtxoState::Spendable)]).await.unwrap();
+			ids.push(store_delegated(&wallet, input, height).await);
+		}
+		split_ids(&wallet).await;
+		let (unchanged, states) = wallet.round_states_to_sync().await.unwrap();
+		assert_eq!(unchanged, ids);
+		assert!(states.is_empty());
+
+		// A lock can be released, so it changes nothing.
+		let from = &[VtxoStateKind::Spendable];
+		db.update_vtxo_state_checked(locked.id(), VtxoState::Locked { holder: None }, from)
+			.await.unwrap();
+		db.update_vtxo_state_checked(spent.id(), VtxoState::Spent, from).await.unwrap();
+		db.remove_vtxo(removed.id()).await.unwrap();
+		db.set_vtxo_expiry_payout_state(paid_out.id(), ExpiryPayoutState::Pending).await.unwrap();
+
+		let (unchanged, states) = wallet.round_states_to_sync().await.unwrap();
+		assert_eq!(unchanged, ids[..1]);
+		assert_eq!(states.iter().map(|s| s.id()).collect::<Vec<_>>(), ids[1..]);
+	}
+
 	#[test]
 	fn refuses_vtxos_without_room_for_unilateral_exit() {
 		let secp = Secp256k1::new();

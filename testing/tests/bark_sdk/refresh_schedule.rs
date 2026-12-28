@@ -5,8 +5,11 @@
 //! `E - 12`, must be refreshed from `E - 24`, and its scheduled
 //! participation is left alone from `E - 14`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use ark::{ProtocolEncoding, Vtxo, VtxoId};
+use ark::vtxo::Full;
 use bark::AutoRefreshStrategy;
 use bark::movement::MovementStatus;
 use bark::persist::models::{StoredRoundState, Unlocked};
@@ -14,10 +17,13 @@ use bark::refresh::MaintenanceRefresh;
 use bark::round::RoundFlowKind;
 use bark::vtxo::VtxoLockHolder;
 use bitcoin_ext::{BlockDelta, BlockHeight};
+use parking_lot::Mutex;
 use server_log::RoundFinished;
+use server_rpc::protos;
 
 use ark_testing::{btc, sat, TestContext};
 use ark_testing::constants::ROUND_CONFIRMATIONS;
+use ark_testing::daemon::captaind::{self, ArkClient};
 use ark_testing::util::{FutureExt, poll_interval};
 
 /// The blocks before expiry at which a refresh is scheduled, with the
@@ -152,6 +158,61 @@ async fn spending_an_input_reschedules_the_rest() {
 	assert_eq!(inputs, vec![b]);
 	assert!(!wallet.history().await.expect("history").iter().any(|m| m.subsystem.kind == "refresh"),
 		"scheduled refreshes that never ran leave no movement");
+}
+
+/// Records the VTXOs whose transaction chain a wallet uploads.
+#[derive(Clone, Default)]
+struct RecordRegistration(Arc<Mutex<Vec<VtxoId>>>);
+
+#[async_trait::async_trait]
+impl captaind::proxy::ArkRpcProxy for RecordRegistration {
+	async fn register_vtxo_transactions(
+		&self, upstream: &mut ArkClient, req: protos::RegisterVtxoTransactionsRequest,
+	) -> Result<protos::Empty, tonic::Status> {
+		self.0.lock().extend(req.vtxos.iter()
+			.map(|v| Vtxo::<Full>::deserialize(v).expect("valid vtxo").id()));
+		Ok(upstream.register_vtxo_transactions(req).await?.into_inner())
+	}
+}
+
+/// Rescheduling a refresh does not upload the transaction chain of a VTXO
+/// the server already has.
+#[tokio::test]
+async fn rescheduling_does_not_upload_registered_vtxos() {
+	let ctx = TestContext::new("bark_sdk/rescheduling_does_not_upload_registered_vtxos").await;
+	let srv = ctx.captaind("server").cfg(|cfg| {
+		cfg.round_interval = Duration::from_secs(3600);
+	}).funded(btc(10)).create().await;
+	let uploads = RecordRegistration::default();
+	let proxy = srv.start_proxy_with_mailbox(uploads.clone(), ()).await;
+	let wallet = ctx.bark_sdk("bark", &proxy)
+		.cfg(|c| {
+			c.daemon.manual_sync = true;
+			// The boards confirm a few blocks apart; keep them in one participation.
+			c.vtxo_refresh_participation_delta = BlockDelta::new(100);
+		})
+		.boarded(sat(400_000))
+		.boarded(sat(300_000))
+		.create().await;
+
+	// The sync that completes a board leaves its registration to the next one.
+	wallet.sync().await;
+	let vtxos = wallet.spendable_vtxos().await.expect("list vtxos");
+	let a = vtxos.iter().find(|v| v.amount() == sat(400_000)).unwrap().id();
+	let b = vtxos.iter().find(|v| v.amount() == sat(300_000)).unwrap().id();
+	assert!(vtxos.iter().all(|v| v.registered), "both boards are registered");
+	assert!(uploads.0.lock().contains(&b), "the proxy sees the uploads");
+	let first_id = only(scheduled_refreshes(&wallet).await, "one scheduled refresh").id();
+	uploads.0.lock().clear();
+
+	let holder = VtxoLockHolder::Action { id: "other-op-test-action".to_string() };
+	wallet.lock_vtxos(vec![a], Some(holder)).await.unwrap();
+	wallet.mark_vtxos_as_spent(vec![a]).await.unwrap();
+	wallet.sync().await;
+
+	let scheduled = only(scheduled_refreshes(&wallet).await, "the remaining vtxo has one scheduled refresh");
+	assert_ne!(scheduled.id(), first_id, "a fresh submission");
+	assert_eq!(*uploads.0.lock(), vec![], "nothing is uploaded again");
 }
 
 /// A manual refresh takes along the VTXOs that should be refreshed.
