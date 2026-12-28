@@ -94,7 +94,7 @@ use m0043_index_vtxo_state::Migration0043;
 use m0044_board::Migration0044;
 use m0045_htlc_preimage::Migration0045;
 
-use super::{expiry_payout, movement_index, refresh_proof};
+use super::{expiry_payout, movement_index, refresh_proof, unspent_index};
 
 pub struct MigrationContext {}
 
@@ -160,6 +160,7 @@ impl MigrationContext {
 		refresh_proof::create_table(conn)?;
 		expiry_payout::create_tables(conn)?;
 		movement_index::create_indexes(conn)?;
+		unspent_index::create_table(conn)?;
 
 		Ok(())
 	}
