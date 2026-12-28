@@ -2733,19 +2733,31 @@ impl Wallet {
 		Ok(ret)
 	}
 
-	/// Sync each pending round that has no attempt in progress, and return the
-	/// status of each round it synced.
-	pub async fn sync_pending_rounds(&self) -> anyhow::Result<HashMap<RoundStateId, RoundStatus>> {
+	/// The pending round states a sync can change, after the ids of the others:
+	/// the scheduled participations that are not due and still hold their inputs.
+	async fn round_states_to_sync(
+		&self,
+	) -> anyhow::Result<(Vec<RoundStateId>, Vec<StoredRoundState<Unlocked>>)> {
 		let SplitRoundStates { waiting, loaded: mut states } =
 			self.split_pending_round_states().await?;
-		let mut ret = HashMap::with_capacity(waiting.len() + states.len());
+		let mut unchanged = Vec::with_capacity(waiting.len());
 		for (id, scheduled) in waiting {
 			if self.is_undisturbed(&scheduled).await {
-				ret.insert(id, RoundStatus::Pending);
+				unchanged.push(id);
 			} else if let Some(state) = self.inner.db.get_round_state_by_id(id).await? {
 				states.push(state);
 			}
 		}
+		Ok((unchanged, states))
+	}
+
+	/// Sync each pending round that has no attempt in progress, and return the
+	/// status of each round it synced.
+	pub async fn sync_pending_rounds(&self) -> anyhow::Result<HashMap<RoundStateId, RoundStatus>> {
+		let (waiting, states) = self.round_states_to_sync().await?;
+		let ret = waiting.into_iter()
+			.map(|id| (id, RoundStatus::Pending))
+			.collect::<HashMap<_, _>>();
 		if states.is_empty() {
 			return Ok(ret);
 		}
@@ -2878,7 +2890,7 @@ impl Wallet {
 		&self,
 		last_round_event: Option<&RoundEvent>,
 	) -> anyhow::Result<()> {
-		let states = self.pending_round_states().await?;
+		let (_, states) = self.round_states_to_sync().await?;
 		if states.is_empty() {
 			return Ok(());
 		}
