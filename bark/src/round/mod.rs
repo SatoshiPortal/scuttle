@@ -4,7 +4,7 @@
 
 pub mod refresh_proof;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::iter;
 use std::borrow::Cow;
@@ -2362,8 +2362,19 @@ impl Wallet {
 		// Get mailbox identifier for VTXO delivery
 		let unblinded_mailbox_id = self.mailbox_identifier();
 
-		// Register VTXO transaction chains with server before round participation
-		self.register_vtxo_transactions_with_server(&participation.inputs).await
+		// Register VTXO transaction chains with server before round participation.
+		// Inputs already marked `registered` skip the upload.
+		let input_ids = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+		let registered = self.inner.db.get_wallet_vtxos(&input_ids).await
+			.context("failed to load input vtxos")?
+			.into_iter()
+			.filter(|v| v.registered)
+			.map(|v| v.id())
+			.collect::<HashSet<_>>();
+		let unregistered = participation.inputs.iter()
+			.filter(|v| !registered.contains(&v.id()))
+			.collect::<Vec<_>>();
+		self.register_vtxo_transactions_with_server(unregistered).await
 			.context("failed to register input vtxo transactions with server")?;
 
 		// Generate attestations for input vtxos
