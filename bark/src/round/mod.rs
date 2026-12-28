@@ -50,6 +50,7 @@ use crate::{Wallet, WalletVtxo, SECP, SUBSCRIBE_REQUEST_TIMEOUT};
 use crate::movement::{MovementId, MovementStatus};
 use crate::movement::update::MovementUpdate;
 use crate::persist::models::{RoundStateId, StoredRoundState, Unlocked};
+use crate::refresh::SplitRoundStates;
 use crate::subsystem::{RoundMovement, Subsystem};
 use crate::vtxo::{validate_vtxo_tree_params, VtxoLockHolder, VtxoStateKind, VtxoState};
 
@@ -759,7 +760,8 @@ impl RoundState {
 				// an interactive registration can still take.
 				let tip = wallet.inner.chain.tip().await?;
 				let before_height = scheduled_height.is_some_and(|h| h > tip);
-				let lost = wallet.gone_vtxos(&self.participation.inputs).await?;
+				let inputs = self.participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+				let lost = wallet.gone_vtxos(&inputs).await?;
 				let all_lost = lost.len() == self.participation.inputs.len();
 				let other_cosigners =
 					self.participation.cosigner_strategy != wallet.config().cosigner_strategy;
@@ -2734,14 +2736,23 @@ impl Wallet {
 	/// Sync each pending round that has no attempt in progress, and return the
 	/// status of each round it synced.
 	pub async fn sync_pending_rounds(&self) -> anyhow::Result<HashMap<RoundStateId, RoundStatus>> {
-		let states = self.pending_round_states().await?;
+		let SplitRoundStates { waiting, loaded: mut states } =
+			self.split_pending_round_states().await?;
+		let mut ret = HashMap::with_capacity(waiting.len() + states.len());
+		for (id, scheduled) in waiting {
+			if self.is_undisturbed(&scheduled).await {
+				ret.insert(id, RoundStatus::Pending);
+			} else if let Some(state) = self.inner.db.get_round_state_by_id(id).await? {
+				states.push(state);
+			}
+		}
 		if states.is_empty() {
-			return Ok(HashMap::new());
+			return Ok(ret);
 		}
 
 		debug!("Syncing {} pending round states...", states.len());
 
-		let ret = Arc::new(parking_lot::Mutex::new(HashMap::with_capacity(states.len())));
+		let ret = Arc::new(parking_lot::Mutex::new(ret));
 		let sync_one = |state: StoredRoundState<Unlocked>| {
 			let ret = ret.clone();
 			async move {
