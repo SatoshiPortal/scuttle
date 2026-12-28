@@ -260,3 +260,18 @@ CREATE INDEX idx_bark_movements_sent_to_movement_id
 			ON bark_movements_sent_to (movement_id);
 CREATE INDEX idx_bark_movements_received_on_movement_id
 			ON bark_movements_received_on (movement_id);
+CREATE TABLE bark_unspent_vtxo (
+			vtxo_id TEXT PRIMARY KEY
+		) WITHOUT ROWID;
+CREATE TRIGGER bark_unspent_vtxo_add
+		AFTER INSERT ON bark_vtxo_state WHEN NEW.state_kind != 'Spent' BEGIN
+			INSERT OR IGNORE INTO bark_unspent_vtxo VALUES (NEW.vtxo_id);
+		END;
+CREATE TRIGGER bark_unspent_vtxo_spend
+		AFTER INSERT ON bark_vtxo_state WHEN NEW.state_kind = 'Spent' BEGIN
+			DELETE FROM bark_unspent_vtxo WHERE vtxo_id = NEW.vtxo_id;
+		END;
+CREATE TRIGGER bark_unspent_vtxo_delete
+		AFTER DELETE ON bark_vtxo BEGIN
+			DELETE FROM bark_unspent_vtxo WHERE vtxo_id = OLD.id;
+		END;

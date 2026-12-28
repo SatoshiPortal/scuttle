@@ -15,6 +15,7 @@ mod movement_index;
 mod query;
 mod refresh_proof;
 mod timestamp;
+mod unspent_index;
 
 
 use std::collections::HashMap;

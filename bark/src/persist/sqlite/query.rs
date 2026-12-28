@@ -426,7 +426,8 @@ const VTXO_VIEW_COLUMNS: &str =
 /// id list. This finds the latest state of the listed VTXOs only.
 fn vtxo_view_of(ids_query: &str) -> String {
 	format!(
-		"(SELECT v.id, v.raw_bare, v.exit_depth, v.exit_tx_weight, v.registered, vs.state
+		"(SELECT v.id, v.expiry_height, v.amount_sat, v.raw_bare, v.exit_depth,
+			v.exit_tx_weight, v.registered, vs.state, vs.state_kind
 		FROM bark_vtxo AS v
 		JOIN bark_vtxo_state AS vs
 			ON vs.id = (SELECT MAX(id) FROM bark_vtxo_state WHERE vtxo_id = v.id)
@@ -517,16 +518,26 @@ pub fn get_all_vtxos(conn: &Connection) -> anyhow::Result<Vec<WalletVtxo>> {
 	rows_to_wallet_vtxos(rows)
 }
 
+/// Reads the state history of every VTXO only if `state` includes the spent ones.
+fn vtxos_by_state_query(state: &[VtxoStateKind]) -> String {
+	let source = if state.contains(&VtxoStateKind::Spent) {
+		"vtxo_view".to_owned()
+	} else {
+		vtxo_view_of("SELECT vtxo_id FROM bark_unspent_vtxo")
+	};
+	format!(
+		"SELECT {VTXO_VIEW_COLUMNS}
+		FROM {source}
+		WHERE state_kind IN (SELECT atom FROM json_each(?1))
+		ORDER BY expiry_height ASC, amount_sat DESC",
+	)
+}
+
 pub fn get_vtxos_by_state(
 	conn: &Connection,
 	state: &[VtxoStateKind]
 ) -> anyhow::Result<Vec<WalletVtxo>> {
-	let query = format!(
-		"SELECT {VTXO_VIEW_COLUMNS}
-		FROM vtxo_view
-		WHERE state_kind IN (SELECT atom FROM json_each(?))
-		ORDER BY expiry_height ASC, amount_sat DESC",
-	);
+	let query = vtxos_by_state_query(state);
 
 	let mut statement = conn.prepare(&query)?;
 	let rows = statement.query(&[&serde_json::to_string(&state)?])?;
@@ -735,17 +746,16 @@ pub fn release_vtxo_lock(
 	Ok(())
 }
 
-/// The ids of the vtxos that are not marked `registered` and not in the
-/// state bound to the first parameter.
+/// The ids of the vtxos that are not marked `registered` and not spent.
 ///
-/// The cross join has the state checked first. `registered` is stored
+/// The cross join has the unspent vtxos read first. `registered` is stored
 /// behind the VTXO's genesis, so reading it for every spent VTXO would read
 /// most of the database.
 const UNREGISTERED_VTXO_IDS: &str =
 	"SELECT v.id
-	FROM most_recent_vtxo_state AS vs
-	CROSS JOIN bark_vtxo AS v ON v.id = vs.vtxo_id
-	WHERE vs.state_kind != ?1 AND v.registered = 0";
+	FROM bark_unspent_vtxo AS u
+	CROSS JOIN bark_vtxo AS v ON v.id = u.vtxo_id
+	WHERE v.registered = 0";
 
 /// Set the `registered` flag on the given vtxos, recording that their
 /// recovery state (mailbox ID post + signed transaction chain) has been
@@ -771,7 +781,7 @@ pub fn get_unregistered_vtxo_ids(
 	conn: &Connection,
 ) -> anyhow::Result<Vec<VtxoId>> {
 	let mut statement = conn.prepare(UNREGISTERED_VTXO_IDS)?;
-	let mut rows = statement.query([VtxoStateKind::Spent.as_str()])?;
+	let mut rows = statement.query([])?;
 
 	let mut ids = Vec::new();
 	while let Some(row) = rows.next()? {
@@ -1543,8 +1553,10 @@ mod test {
 
 	/// The plan of a query, one step per line.
 	fn query_plan(conn: &Connection, query: &str) -> String {
-		conn.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap()
-			.query_map(["[]"], |row| row.get::<_, String>(3)).unwrap()
+		let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap();
+		let params = vec!["[]"; statement.parameter_count()];
+		statement
+			.query_map(rusqlite::params_from_iter(params), |row| row.get::<_, String>(3)).unwrap()
 			.collect::<Result<Vec<_>, _>>().unwrap()
 			.join("\n")
 	}
@@ -1580,9 +1592,58 @@ mod test {
 		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
 
 		let plan = query_plan(&conn, UNREGISTERED_VTXO_IDS);
-		let state = plan.find("SEARCH vs ").expect(&plan);
+		let unspent = plan.find("SCAN u").expect(&plan);
 		let vtxo = plan.find("SEARCH v ").expect(&plan);
-		assert!(state < vtxo, "{}", plan);
+		assert!(unspent < vtxo, "{}", plan);
+	}
+
+	#[test]
+	fn test_unspent_vtxos_are_read_without_the_history() {
+		let (_, mut conn) = in_memory_db();
+		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
+
+		let plan = query_plan(&conn, &vtxos_by_state_query(&[VtxoStateKind::Spendable]));
+		assert!(!plan.contains("SCAN bark_vtxo_state"), "{}", plan);
+		assert!(!plan.contains("SCAN v"), "{}", plan);
+	}
+
+	#[test]
+	fn test_unspent_vtxo_table_follows_the_latest_state() {
+		let (_, mut conn) = in_memory_db();
+		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
+		let unspent = |conn: &Connection| conn
+			.prepare("SELECT vtxo_id FROM bark_unspent_vtxo ORDER BY vtxo_id").unwrap()
+			.query_map([], |row| row.get::<_, String>(0)).unwrap()
+			.collect::<Result<Vec<_>, _>>().unwrap();
+		let sorted = |ids: &[VtxoId]| {
+			let mut ids = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+			ids.sort();
+			ids
+		};
+
+		let [a, b, c] = [&VTXO_VECTORS.board_vtxo, &VTXO_VECTORS.arkoor_htlc_out_vtxo, &VTXO_VECTORS.round1_vtxo];
+		let tx = conn.transaction().unwrap();
+		store_vtxo_with_initial_state(&tx, a, &VtxoState::Spendable).unwrap();
+		store_vtxo_with_initial_state(&tx, b, &VtxoState::Exited).unwrap();
+		store_vtxo_with_initial_state(&tx, c, &VtxoState::Spent).unwrap();
+		tx.commit().unwrap();
+		assert_eq!(unspent(&conn), sorted(&[a.id(), b.id()]));
+
+		let locked = VtxoState::Locked { holder: None };
+		update_vtxo_state_checked(&conn, a.id(), VtxoState::Spent, &[VtxoStateKind::Spendable]).unwrap();
+		update_vtxo_state_checked(&conn, c.id(), locked, &[VtxoStateKind::Spent]).unwrap();
+		assert_eq!(unspent(&conn), sorted(&[b.id(), c.id()]));
+
+		// A migration that recreates the state table drops its triggers.
+		conn.execute_batch("DROP TRIGGER bark_unspent_vtxo_spend;").unwrap();
+		update_vtxo_state_checked(&conn, b.id(), VtxoState::Spent, &[VtxoStateKind::Exited]).unwrap();
+		MigrationContext{}.do_all_migrations(&mut conn).unwrap();
+		assert_eq!(unspent(&conn), sorted(&[c.id()]));
+
+		let tx = conn.transaction().unwrap();
+		delete_vtxo(&tx, c.id()).unwrap();
+		tx.commit().unwrap();
+		assert!(unspent(&conn).is_empty());
 	}
 
 	#[test]
