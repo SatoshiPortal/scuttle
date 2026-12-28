@@ -35,6 +35,7 @@ use log::{debug, error, info, trace, warn};
 use tokio::sync::{self, watch};
 
 use ark::{ArkInfo, VtxoId};
+use ark::cosigner::CosignerStrategy;
 use ark::tree::signed::UnlockHash;
 use bitcoin_ext::BlockHeight;
 use server_rpc::MAX_NB_ROUND_PARTICIPATION_INPUTS;
@@ -47,7 +48,7 @@ use crate::persist::models::{RoundStateId, StoredRoundState, Unlocked};
 use crate::round::{RoundFlowState, RoundStatus};
 use crate::subsystem::RoundMovement;
 use crate::utils::{in_flight_vtxos_from_error, rejected_vtxos_from_error};
-use crate::vtxo::{FilterVtxos, RefreshStrategy};
+use crate::vtxo::{FilterVtxos, RefreshStrategy, VtxoState};
 
 /// The error of a refresh while the server has disabled round participation.
 pub(crate) const ROUNDS_DISABLED: &str = "the server has disabled round participation";
@@ -98,6 +99,25 @@ pub struct RefreshManager {
 	/// status the server reported within its margin.
 	margin_checked: Mutex<HashMap<UnlockHash, BlockHeight>>,
 	reports: watch::Sender<Option<Arc<FlushReport>>>,
+	/// The pending scheduled participations loaded so far.
+	scheduled: Mutex<HashMap<RoundStateId, Arc<ScheduledParticipation>>>,
+}
+
+/// What a pending scheduled participation holds, without its full input
+/// VTXOs, which are slow to load. None of it changes while the participation
+/// is pending, and a round state id is never used again.
+pub(crate) struct ScheduledParticipation {
+	inputs: Vec<VtxoId>,
+	height: BlockHeight,
+	cosigner_strategy: CosignerStrategy,
+}
+
+/// The pending round states, see [Wallet::split_pending_round_states].
+pub(crate) struct SplitRoundStates {
+	/// The scheduled participations whose margin the tip has not reached.
+	pub waiting: Vec<(RoundStateId, Arc<ScheduledParticipation>)>,
+	/// All others, and the ones not loaded before.
+	pub loaded: Vec<StoredRoundState<Unlocked>>,
 }
 
 impl RefreshManager {
@@ -108,6 +128,7 @@ impl RefreshManager {
 			running: sync::Mutex::new(()),
 			margin_checked: Mutex::new(HashMap::new()),
 			reports: watch::Sender::new(None),
+			scheduled: Mutex::new(HashMap::new()),
 		}
 	}
 
@@ -206,6 +227,59 @@ impl Wallet {
 		&self.inner.refresh
 	}
 
+	/// The pending round states, like [Wallet::pending_round_states], but
+	/// without loading the scheduled participations seen before that are not
+	/// due yet. The server runs none of those before their height. Without a
+	/// chain tip, all are loaded.
+	pub(crate) async fn split_pending_round_states(&self) -> anyhow::Result<SplitRoundStates> {
+		let ids = self.inner.db.get_pending_round_state_ids().await?;
+		let mut known = {
+			let mut scheduled = self.inner.refresh.scheduled.lock().expect("poisoned");
+			let pending = ids.iter().copied().collect::<HashSet<_>>();
+			scheduled.retain(|id, _| pending.contains(id));
+			scheduled.clone()
+		};
+		if !known.is_empty() {
+			let tip = self.inner.chain.tip().await.ok();
+			let margin = self.config().vtxo_refresh_schedule_margin;
+			known.retain(|_, s| tip.is_some_and(|tip| tip + margin < s.height));
+		}
+
+		let mut ret = SplitRoundStates { waiting: Vec::new(), loaded: Vec::new() };
+		for id in ids {
+			if let Some(scheduled) = known.get(&id) {
+				ret.waiting.push((id, scheduled.clone()));
+				continue;
+			}
+			let Some(stored) = self.inner.db.get_round_state_by_id(id).await? else { continue };
+			if let RoundFlowState::NonInteractivePending {
+				scheduled_height: Some(height), ..
+			} = stored.state().flow {
+				let participation = stored.state().participation();
+				let scheduled = Arc::new(ScheduledParticipation {
+					inputs: participation.inputs.iter().map(|v| v.id()).collect(),
+					height,
+					cosigner_strategy: participation.cosigner_strategy.clone(),
+				});
+				self.inner.refresh.scheduled.lock().expect("poisoned").insert(id, scheduled);
+			}
+			ret.loaded.push(stored);
+		}
+		Ok(ret)
+	}
+
+	/// Whether a sync of this waiting participation would change nothing: the
+	/// wallet still holds every input and none is decided for a payout.
+	pub(crate) async fn is_undisturbed(&self, scheduled: &ScheduledParticipation) -> bool {
+		// An error here includes an input the wallet no longer has.
+		self.inner.db.get_wallet_vtxos(&scheduled.inputs).await.is_ok_and(|inputs| {
+			inputs.iter().all(|v| {
+				matches!(v.state, VtxoState::Spendable | VtxoState::Locked { .. })
+					&& v.expiry_payout_state.is_none()
+			})
+		})
+	}
+
 	/// Take the cross-process refresh schedule lock. A flush holds it, and
 	/// so does an interactive refresh from planning its inputs until it
 	/// registers them.
@@ -251,11 +325,11 @@ impl Wallet {
 		let (_, ark_info) = self.require_server().await?;
 		let tip = self.inner.chain.tip().await?;
 		let fee_rate = self.inner.chain.fee_rates().await.fast;
-		let round_states = self.pending_round_states().await?;
+		let round_states = self.split_pending_round_states().await?;
 		let mut left_out = excluded.clone();
 		left_out.extend(self.inner.exit.get_exit_vtxo_ids().await.into_iter()
 			.filter(|id| !requested.contains(id)));
-		left_out.extend(round_states.iter()
+		left_out.extend(round_states.loaded.iter()
 			.filter(|s| matches!(s.state().flow,
 				RoundFlowState::InteractivePending | RoundFlowState::InteractiveOngoing { .. },
 			))
@@ -282,18 +356,33 @@ impl Wallet {
 			.collect();
 
 		let mut pending = Vec::new();
-		for stored in round_states {
+		let held = spendable.iter().map(|v| v.id()).collect::<HashSet<_>>();
+		for (state_id, scheduled) in round_states.waiting {
+			let not_spendable = scheduled.inputs.iter().copied()
+				.filter(|id| !held.contains(id))
+				.collect::<Vec<_>>();
+			let gone = self.gone_vtxos(&not_spendable).await?;
+			pending.push(PendingParticipation {
+				state_id,
+				inputs: scheduled.inputs.clone(),
+				height: Some(scheduled.height),
+				dropped: !gone.is_empty() && gone.len() < scheduled.inputs.len(),
+				cosigner_strategy: scheduled.cosigner_strategy.clone(),
+			});
+		}
+		for stored in round_states.loaded {
 			let RoundFlowState::NonInteractivePending { scheduled_height, .. } = stored.state().flow
 			else {
 				continue;
 			};
 			let participation = stored.state().participation();
-			let gone = self.gone_vtxos(&participation.inputs).await?;
+			let inputs = participation.inputs.iter().map(|v| v.id()).collect::<Vec<_>>();
+			let gone = self.gone_vtxos(&inputs).await?;
 			pending.push(PendingParticipation {
 				state_id: stored.id(),
-				inputs: participation.inputs.iter().map(|v| v.id()).collect(),
+				dropped: !gone.is_empty() && gone.len() < inputs.len(),
+				inputs,
 				height: scheduled_height,
-				dropped: !gone.is_empty() && gone.len() < participation.inputs.len(),
 				cosigner_strategy: participation.cosigner_strategy.clone(),
 			});
 		}

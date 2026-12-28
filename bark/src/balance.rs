@@ -173,7 +173,8 @@ impl Wallet {
 		}
 
 		let mut counted = HashSet::with_capacity(vtxos.len());
-		for round in self.pending_round_states().await? {
+		// A waiting scheduled participation locks none of its inputs.
+		for round in self.split_pending_round_states().await?.loaded {
 			let holder = round.state().lock_holder();
 			for input in round.state().locked_pending_inputs() {
 				let Some(vtxo) = vtxos.get(&input.id()) else { continue };

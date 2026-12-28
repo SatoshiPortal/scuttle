@@ -171,21 +171,21 @@ impl Wallet {
 		Ok(unavailable)
 	}
 
-	/// The VTXOs of `vtxos` the wallet can no longer spend: spent, exited or
+	/// The VTXOs of `ids` the wallet can no longer spend: spent, exited or
 	/// absent. A locked VTXO is not gone, because the lock can be released.
 	///
 	/// # Errors
 	/// - If a database error occurs.
-	pub(crate) async fn gone_vtxos(&self, vtxos: &[Vtxo<Full>]) -> anyhow::Result<Vec<VtxoId>> {
+	pub(crate) async fn gone_vtxos(&self, ids: &[VtxoId]) -> anyhow::Result<Vec<VtxoId>> {
 		let mut gone = Vec::new();
-		for vtxo in vtxos.iter() {
-			let stored = self.inner.db.get_wallet_vtxo(vtxo.id()).await
-				.with_context(|| format!("error querying vtxo {}", vtxo.id()))?;
+		for id in ids.iter().copied() {
+			let stored = self.inner.db.get_wallet_vtxo(id).await
+				.with_context(|| format!("error querying vtxo {}", id))?;
 			let spendable = stored.is_some_and(|v| matches!(
 				v.state, VtxoState::Spendable | VtxoState::Locked { .. },
 			));
 			if !spendable {
-				gone.push(vtxo.id());
+				gone.push(id);
 			}
 		}
 		Ok(gone)
