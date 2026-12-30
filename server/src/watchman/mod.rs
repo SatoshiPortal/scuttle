@@ -656,6 +656,8 @@ impl Watchman {
 	/// the frontier telemetry.
 	async fn scan_frontier(&self) -> anyhow::Result<FrontierWork> {
 		let frontier = self.db.read(async |t| t.get_frontier().await).await?;
+		// A VTXO leaves the frontier when its spend confirms.
+		self.destination.retain_in_progress(|id| frontier.contains_key(id));
 
 		let mut claims = Vec::new();
 		let mut progress = Vec::new();
@@ -858,16 +860,20 @@ impl Watchman {
 		vtxos: &[ServerVtxo],
 		fee_rate: FeeRate,
 	) -> anyhow::Result<()> {
+		let ids = vtxos.iter().map(|v| v.id()).collect::<Vec<_>>();
 		let (index, script) = match &self.destination {
 			SweepDestination::Fixed(script) => (None, script.clone()),
-			SweepDestination::Ranged(_) => {
-				let (_, index, script) = self.db.read(async |t| self.destination.script(t, &[]).await).await?;
+			SweepDestination::Ranged(..) => {
+				let (_, index, script) = self.db.read(async |t| self.destination.script(t, &[], &ids).await).await?;
 				(index, script)
 			},
 		};
 		let tx = self.build_claim_tx(vtxos, fee_rate, script).await?;
 		let txid = tx.compute_txid();
 		self.broadcast_claim(vtxos, &tx, index).await?;
+		if let Some(index) = index {
+			self.destination.remember(&ids, index);
+		}
 
 		let total_output_value = tx.output.iter().map(|o| o.value).sum::<Amount>();
 		let total_input_value = vtxos.iter().map(|v| v.amount()).sum::<Amount>();

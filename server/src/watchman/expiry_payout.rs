@@ -384,10 +384,15 @@ impl Watchman {
 			prior_seen = wallet.tx_graph().get_tx_node(latest_txid).and_then(|node| node.last_seen);
 		}
 		let max_fee = self.config.expiry_payout_max_fee_rate;
+		let root_ids = group.inputs.iter().map(|root| root.id()).collect::<Vec<_>>();
+		// The index of the operator output of a new attempt.
+		let mut operator_index = None;
 		let (payout, fee, sweep_index, change_spk) = if let (Some((latest, fee)), false) = (&group.latest, bump) {
 			(latest.clone(), *fee, None, None)
 		} else {
-			let (skipped, index, drain) = self.db.read(async |t| self.destination.script(t, &group.payouts).await).await?;
+			let (skipped, index, drain) = self.db.read(async |t|
+				self.destination.script(t, &group.payouts, &root_ids).await
+			).await?;
 			let prior = group.latest.as_ref().map(|(tx, _)| tx);
 			let (mut payout, mut fee, mut change_spk) = self.build_expiry_payout(
 				&mut wallet, &group, view, bump_target, prior, &drain).await?;
@@ -417,9 +422,8 @@ impl Watchman {
 			ensure!(checks.len() == 1 && checks[0].allowed,
 				"Core preflight rejected expiry payout: {:?}",
 				checks.first().and_then(|check| check.reject_reason.as_deref()));
-			let sweep_index = index.filter(|_| payout.output.iter().any(|out| out.script_pubkey == drain))
-				.or(skipped);
-			(payout, fee, sweep_index, Some(change_spk))
+			operator_index = index.filter(|_| payout.output.iter().any(|out| out.script_pubkey == drain));
+			(payout, fee, operator_index.or(skipped), Some(change_spk))
 		};
 		let payout_txid = payout.compute_txid();
 		let is_new_attempt = group.latest.as_ref().is_none_or(|(tx, _)| tx.compute_txid() != payout_txid);
@@ -449,6 +453,9 @@ impl Watchman {
 				let _ = wallet.take_staged();
 			}
 			return Err(error);
+		}
+		if let Some(index) = operator_index {
+			self.destination.remember(&root_ids, index);
 		}
 		let _ = wallet.take_staged();
 		crate::telemetry::set_wallet_balance(wallet.kind(), wallet.balance());
