@@ -31,7 +31,7 @@ impl From<Address> for SweepDestination {
 }
 
 impl SweepDestination {
-	pub(super) fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+	pub(crate) fn from_config(cfg: &Config) -> anyhow::Result<Self> {
 		match (&cfg.sweep_address, &cfg.sweep_descriptor) {
 			(Some(addr), None) => Ok(Self::Fixed(addr.clone().require_network(cfg.network)
 				.context("sweep_address network mismatch")?.script_pubkey())),

@@ -986,6 +986,7 @@ pub mod watchmand {
 		/// It also checks if all required configurations are available
 		pub fn validate(&self) -> anyhow::Result<()> {
 			self.bitcoind.validate()?;
+			crate::watchman::SweepDestination::from_config(self)?;
 			Ok(())
 		}
 
@@ -1301,6 +1302,10 @@ mod test {
 
 		// some configs are mandatory but can't be set in defaults
 		cfg.bitcoind.cookie = Some(".cookie".into());
+		cfg.validate().expect_err("no sweep destination");
+		cfg.sweep_address = Some(
+			"bcrt1p28cpcjynxvz3pyvd99wu7f5uxxkflttec6t4sxndxdsgtxksnp7q90rfcv".parse().unwrap(),
+		);
 
 		cfg.validate().expect("error validating default config");
 	}
