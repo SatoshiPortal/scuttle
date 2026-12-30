@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{self, AtomicUsize};
 use std::time::Duration;
 
-use bitcoin::{Amount, FeeRate, Transaction, Txid, Witness};
+use bitcoin::{Amount, FeeRate, SignedAmount, Transaction, Txid, Witness};
 use bitcoin_ext::BlockDelta;
 use bitcoin_ext::rpc::RpcApi;
 
@@ -15,9 +15,10 @@ use server_rpc::protos;
 
 use ark_testing::{btc, constants, sat, TestContext};
 use ark_testing::balance::assert_balance_consistent;
+use ark_testing::constants::ROUND_CONFIRMATIONS;
 use ark_testing::refresh_schedule::{assert_scheduled_since, refresh_generation};
 use ark_testing::daemon::captaind::{self, ArkClient};
-use ark_testing::util::action_drive_factor;
+use ark_testing::util::{action_drive_factor, FutureExt};
 
 /// Sends every prepare_offboard request to the server twice, like a
 /// client that lost the first response and retries. The server must
@@ -586,6 +587,80 @@ async fn offboard_cancels_when_fees_change_after_lost_session() {
 	ctx.generate_blocks(1).await;
 	assert_eq!(ctx.bitcoind().get_received_by_address(&address), sat(799_756));
 	assert_eq!(assert_balance_consistent(&wallet, false).await.spendable, sat(0));
+}
+
+/// A refresh that was booked before an offboard takes its input while the
+/// offboard is cut off. The offboard can no longer complete, so the wallet
+/// cancels it and releases its other input instead of asking the server forever.
+#[tokio::test]
+async fn offboard_cancels_when_a_refresh_took_an_input() {
+	const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+	let ctx = TestContext::new("bark_sdk/offboard_cancels_when_a_refresh_took_an_input").await;
+	let srv = ctx.captaind("server").no_vtxo_pool()
+		.funded(btc(10))
+		.cfg(|c| c.offboard_session_timeout = SESSION_TIMEOUT)
+		.create().await;
+	let proxy = srv.start_proxy_no_mailbox(DropFirstFinishRequestProxy::new()).await;
+
+	// Manual sync only, so the test controls each recovery step.
+	let wallet = ctx.bark_sdk("bark", &proxy)
+		.cfg(|c| c.daemon.manual_sync = true)
+		.funded(btc(1))
+		.create().await;
+	let vtxos = ctx.board(&wallet, &[sat(500_000), sat(300_000)]).await;
+	let (refreshed, kept) = (vtxos[0].id(), vtxos[1].id());
+
+	wallet.refresh_vtxos_delegated(vec![refreshed]).await
+		.expect("book the refresh")
+		.expect("a participation was submitted");
+
+	// The proxy swallows the finish request, so nothing is forfeited.
+	let address = ctx.bitcoind().get_new_address();
+	let err = wallet.offboard_all(address.clone()).await
+		.expect_err("the proxy should have dropped the finish request");
+	let err = format!("{err:#}");
+	assert!(err.contains("dropped the finish_offboard request"), "unexpected error: {err}");
+
+	// Once the session is gone the server can use the input in the round.
+	tokio::time::sleep(2 * SESSION_TIMEOUT).await;
+	let mut log_finished = srv.subscribe_round_broadcast();
+	srv.trigger_round().await;
+	let finished = log_finished.recv().wait(Duration::from_secs(30)).await
+		.expect("the round must finish");
+	ctx.await_transaction(finished.txid).await;
+
+	// First sync: the finish retry is rejected (unknown session), the tx
+	// is not on chain, so the wallet falls back to a fresh prepare.
+	wallet.sync_pending_offboards().await.expect("sync pending offboards");
+	let pending = wallet.pending_offboards().await.expect("pending offboards");
+	assert_eq!(pending.len(), 1);
+	assert!(
+		matches!(pending[0].progress, Progress::ReadyForOffboard { prior_txid: Some(..), .. }),
+		"expected fallback to a fresh prepare: {:?}", pending[0].progress,
+	);
+
+	// The refresh is not complete yet, so the wallet has no proof that the
+	// offboard died and keeps looking for its tx.
+	wallet.sync_pending_offboards().await.expect("sync pending offboards");
+	assert_eq!(wallet.pending_offboards().await.expect("pending offboards").len(), 1);
+	assert_eq!(offboard_movement(&wallet).await.status, MovementStatus::Pending);
+
+	ctx.generate_blocks(ROUND_CONFIRMATIONS).await;
+	wallet.chain().invalidate_caches().await;
+	wallet.sync_pending_rounds().await.expect("complete the refresh");
+	assert_eq!(wallet.get_vtxo_by_id(refreshed).await.expect("refreshed vtxo").state, VtxoState::Spent);
+
+	wallet.sync_pending_offboards().await.expect("sync pending offboards");
+	assert!(wallet.pending_offboards().await.expect("pending offboards").is_empty(),
+		"the offboard should have been cancelled");
+	let movement = offboard_movement(&wallet).await;
+	assert_eq!((movement.status, movement.effective_balance),
+		(MovementStatus::Failed, SignedAmount::ZERO));
+	assert_eq!(wallet.get_vtxo_by_id(kept).await.expect("kept vtxo").state, VtxoState::Spendable);
+	assert_eq!(assert_balance_consistent(&wallet, false).await.spendable, sat(800_000),
+		"the refreshed and the released sats should both be spendable");
+	assert_eq!(ctx.bitcoind().get_received_by_address(&address), Amount::ZERO);
 }
 
 /// Offboards and on-chain sends return the movement that records them.
