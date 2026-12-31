@@ -435,8 +435,8 @@ async fn pos_pairing_and_lightning_address() {
 	let (status, _) = posd.call(Method::POST, "/api/v1/owner/invites", Some(&store.till), None).await;
 	assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-	// The terminal shows the store's brand, and the owner can change it. The
-	// install manifest of a pairing link is in the brand too.
+	// The owner can change the brand before the store has a Lightning address.
+	// The terminal and the pairing link's manifest both show the new brand.
 	let terminal = posd.ok(Method::GET, "/api/v1/terminal", Some(&store.till), None).await;
 	assert_eq!(terminal["store"]["brand"], ALPHA);
 	assert_eq!(terminal["store"]["currency_decimals"], 2);
@@ -462,6 +462,38 @@ async fn pos_pairing_and_lightning_address() {
 	let updated = posd.ok(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
 		Some(json!({ "lightning_address_name": "cafe" }))).await;
 	assert_eq!(updated["lightning_address"], format!("cafe@{}", beta_host));
+
+	// Neither a rename, a removal nor a move to a free domain can release
+	// the address. A rejected request must leave the whole store unchanged.
+	for patch in [
+		json!({ "lightning_address_name": "newcafe", "name": "New Café" }),
+		json!({ "lightning_address_name": "" }),
+		json!({ "brand": ALPHA }),
+	] {
+		let (status, body) = posd.call(Method::PATCH, "/api/v1/owner/store",
+			Some(&store.owner_token), Some(patch)).await;
+		assert_eq!(status, StatusCode::CONFLICT, "{}", body);
+	}
+	let current = posd.ok(Method::GET, "/api/v1/owner/store", Some(&store.owner_token), None).await;
+	assert_eq!(current, updated);
+	let (status, _, _) = register(&ctx, &store, "competitor", BETA, "cafe").await;
+	assert_eq!(status, StatusCode::CONFLICT);
+
+	// The owner can repeat the address and change the other fields.
+	let edited = posd.ok(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
+		Some(json!({
+			"brand": BETA, "lightning_address_name": "cafe",
+			"name": "New Café", "currency": "USD", "onchain_min_sat": 75_000,
+		}))).await;
+	assert_eq!(edited["lightning_address"], updated["lightning_address"]);
+	assert_eq!(edited["name"], "New Café");
+	assert_eq!(edited["currency"], "USD");
+	assert_eq!(edited["onchain_min_sat"], 75_000);
+	let edited = posd.ok(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
+		Some(json!({ "currency": "CRC" }))).await;
+	assert_eq!(edited["lightning_address"], updated["lightning_address"]);
+	assert_eq!(edited["currency"], "CRC");
+
 	let (status, pay_request) = get(&format!("{}/.well-known/lnurlp/cafe", beta)).await;
 	assert_eq!(status, StatusCode::OK);
 	assert_eq!(pay_request["tag"], "payRequest");
@@ -553,9 +585,16 @@ async fn pos_reserved_lightning_names() {
 	let assign = json!({ "ark_address": migrated, "name": "legacy" });
 	let (status, _) = posd.call(Method::POST, "/api/v1/admin/lightning-addresses", Some(&alpha_op), Some(assign.clone())).await;
 	assert_eq!(status, StatusCode::NOT_FOUND, "an operator assigns on its own domain only");
-	let assigned = posd.ok(Method::POST, "/api/v1/admin/lightning-addresses", Some(&beta_op), Some(assign)).await;
+	let assigned = posd.ok(Method::POST, "/api/v1/admin/lightning-addresses", Some(&beta_op), Some(assign.clone())).await;
 	let beta = posd.brand_url(BETA);
 	assert_eq!(assigned["lightning_address"], format!("legacy@{}", beta.strip_prefix("http://").unwrap()));
+	// The operator can repeat an assignment but cannot replace it, even
+	// with another name it reserved.
+	let again = posd.ok(Method::POST, "/api/v1/admin/lightning-addresses", Some(&beta_op), Some(assign)).await;
+	assert_eq!(again, assigned);
+	let (status, _) = posd.call(Method::POST, "/api/v1/admin/lightning-addresses", Some(&beta_op),
+		Some(json!({ "ark_address": migrated, "name": "oldcafe" }))).await;
+	assert_eq!(status, StatusCode::CONFLICT);
 	let (status, pay_request) = get(&format!("{}/.well-known/lnurlp/legacy", beta)).await;
 	assert_eq!(status, StatusCode::OK);
 	assert!(pay_request["metadata"].as_str().unwrap().contains("Payment to Migrated Cafe"));
@@ -566,17 +605,30 @@ async fn pos_reserved_lightning_names() {
 		Some(json!({ "ark_address": other, "name": "legacy" }))).await;
 	assert_eq!(status, StatusCode::CONFLICT);
 
-	// An owner cannot rename into a reserved name, nor move a name onto a
-	// domain where it is reserved.
+	// Two concurrent assignments to the unnamed store cannot both succeed.
+	let assign = |name: &str| posd.call(Method::POST, "/api/v1/admin/lightning-addresses",
+		Some(&beta_op), Some(json!({ "ark_address": other, "name": name })));
+	let ((first, _), (second, _)) = tokio::join!(assign("first"), assign("second"));
+	assert!(matches!((first, second),
+		(StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)),
+		"unexpected assignment results: {} and {}", first, second);
+
+	// The first assignment checks reservations on the requested domain.
+	let (status, _) = posd.call(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
+		Some(json!({ "brand": BETA, "lightning_address_name": "oldcafe" }))).await;
+	assert_eq!(status, StatusCode::CONFLICT);
 	let (status, _) = posd.call(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
 		Some(json!({ "lightning_address_name": "oldcafe" }))).await;
 	assert_eq!(status, StatusCode::OK, "oldcafe is only reserved on Beta's domain");
 	let (status, _) = posd.call(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
 		Some(json!({ "brand": BETA }))).await;
 	assert_eq!(status, StatusCode::CONFLICT);
-	let (status, _) = posd.call(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
-		Some(json!({ "currency": "USD" }))).await;
-	assert_eq!(status, StatusCode::OK, "keeping a name is always allowed");
+	// A reservation made later cannot prevent the owner from repeating the name.
+	posd.ok(Method::POST, "/api/v1/admin/reserved-names", Some(&alpha_op),
+		Some(json!({ "names": ["oldcafe"] }))).await;
+	let edited = posd.ok(Method::PATCH, "/api/v1/owner/store", Some(&store.owner_token),
+		Some(json!({ "lightning_address_name": "oldcafe", "currency": "USD" }))).await;
+	assert_eq!(edited["currency"], "USD");
 }
 
 /// A GET to a full URL, so a test can pick the domain.

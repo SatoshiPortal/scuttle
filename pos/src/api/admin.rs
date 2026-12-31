@@ -14,7 +14,9 @@ use utoipa::ToSchema;
 
 use crate::App;
 use crate::api::{Operator, StoreView};
-use crate::api::owner::{LIGHTNING_NAME_RULE, lightning_name_taken, valid_lightning_name};
+use crate::api::owner::{
+	LIGHTNING_NAME_RULE, lightning_name_taken, refuse_address_change, valid_lightning_name,
+};
 use crate::database::{STORE_COLUMNS, Store};
 use crate::error::{ApiResult, ErrorBody, bad_request, not_found};
 
@@ -77,7 +79,9 @@ pub struct AssignLightningAddress {
 	name: String,
 }
 
-/// Gives a store of the operator's brand a Lightning address, reserved or not.
+/// Gives a store of the operator's brand a permanent Lightning address.
+///
+/// The operator can assign a reserved name or repeat the current name.
 #[utoipa::path(
 	post, path = "/admin/lightning-addresses", tag = "operator", security(("admin_token" = [])),
 	request_body = AssignLightningAddress,
@@ -86,7 +90,8 @@ pub struct AssignLightningAddress {
 		(status = 400, description = "The name or the Ark address is not valid", body = ErrorBody),
 		(status = 401, description = "The token is not a brand's admin_token", body = ErrorBody),
 		(status = 404, description = "No store of the brand has the address", body = ErrorBody),
-		(status = 409, description = "Another store has the name", body = ErrorBody),
+		(status = 409, description = "Another store has the name or this store already has a \
+			different name", body = ErrorBody),
 	),
 )]
 pub async fn assign_lightning_address(
@@ -94,19 +99,29 @@ pub async fn assign_lightning_address(
 	op: Operator,
 	Json(req): Json<AssignLightningAddress>,
 ) -> ApiResult<Json<StoreView>> {
-	if !valid_lightning_name(&req.name) {
-		return Err(bad_request(LIGHTNING_NAME_RULE));
-	}
 	// The address as posd stores it, whatever case the caller wrote it in.
 	let ark_address = ark::Address::from_str(&req.ark_address)
 		.map_err(|_| bad_request("not a valid Ark address"))?.to_string();
-	let conn = app.db.conn().await?;
-	let row = conn.query_opt(&format!("
-		UPDATE store s SET lightning_address_name = $3, updated_at = NOW()
-		WHERE s.ark_address = $1 AND s.brand = $2
-		RETURNING {}
-	", STORE_COLUMNS), &[&ark_address, &op.brand.as_str(), &req.name])
-		.await.map_err(lightning_name_taken)?
+	let mut conn = app.db.conn().await?;
+	let tx = conn.transaction().await?;
+	let row = tx.query_opt(&format!("
+		SELECT {} FROM store s WHERE s.ark_address = $1 AND s.brand = $2 FOR UPDATE
+	", STORE_COLUMNS), &[&ark_address, &op.brand.as_str()]).await?
 		.ok_or_else(|| not_found("no store of this brand has that Ark address"))?;
+	let store = Store::from_row(&row);
+	refuse_address_change(&store, &op.brand, Some(&req.name))?;
+	if store.lightning_address_name.is_some() {
+		tx.commit().await?;
+		return Ok(Json(StoreView::new(&app, &store)));
+	}
+	if !valid_lightning_name(&req.name) {
+		return Err(bad_request(LIGHTNING_NAME_RULE));
+	}
+	let row = tx.query_one(&format!("
+		UPDATE store s SET lightning_address_name = $2, updated_at = NOW()
+		WHERE s.id = $1
+		RETURNING {}
+	", STORE_COLUMNS), &[&store.id, &req.name]).await.map_err(lightning_name_taken)?;
+	tx.commit().await?;
 	Ok(Json(StoreView::new(&app, &Store::from_row(&row))))
 }

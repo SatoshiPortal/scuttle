@@ -228,7 +228,8 @@ timestamp:<timestamp>
 its brand's domain (`cornercafe` for `cornercafe@pay.example.com`), or
 empty for none, in which case the line is `lightning_address_name:` and the
 field may be left out of the JSON. A name has 1 to 64 lowercase letters,
-digits, `.`, `-` and `_`.
+digits, `.`, `-` and `_`. Once a store has a Lightning address, its name
+and domain are permanent.
 
 `currency` is one that posd's price source quotes, which the config lists
 (`[price] currencies`). With the Bull Bitcoin source they are `USD`, `CAD`,
@@ -271,12 +272,19 @@ The owner sends `Authorization: Bearer <owner token>`.
 | Method and path | Body | Returns |
 |---|---|---|
 | `GET /api/v1/owner/store` | | `Store` |
-| `PATCH /api/v1/owner/store` | any of `name`, `currency`, `brand`, `onchain_min_sat`, `lightning_address_name` (`""` removes it) | `Store`; `400` for a brand this posd does not serve, `409` for a name taken or reserved on the store's domain |
+| `PATCH /api/v1/owner/store` | any of `name`, `currency`, `brand`, `onchain_min_sat`, `lightning_address_name` | `Store`, `400` for an invalid field, `409` for a taken or reserved name or an attempt to change or remove an existing Lightning address |
 | `POST /api/v1/owner/invites` | | `{"code": "…", "url": "https://…/pair/<code>", "expires_at": "…"}`; valid for 24 hours |
 | `GET /api/v1/owner/devices` | | `{"devices": [{"id": 1, "name": "…", "created_at": "…", "revoked_at": null}]}` |
 | `DELETE /api/v1/owner/devices/<id>` | | `204` |
 | `GET /api/v1/owner/sales?before=<id>&limit=<n>` | | `{"sales": [Sale]}` |
 | `GET /api/v1/owner/sales.csv?from=<date>&to=<date>` | | CSV |
+
+If the store has no Lightning address, the owner can change the `brand`
+and set `lightning_address_name` in the same request. Once the store has
+an address, the owner can omit or repeat those fields. A different name,
+an empty name (`""`) or a different brand returns `409` and leaves the
+whole store unchanged. The owner can still edit the store's display name
+(`name`), `currency` and `onchain_min_sat`.
 
 ## Operator
 
@@ -289,12 +297,13 @@ old name to the store the user's wallet registered.
 | Method and path | Body | Returns |
 |---|---|---|
 | `POST /api/v1/admin/reserved-names` | `{"names": ["cornercafe", …]}`, at most 10,000 | `{"reserved": <names newly reserved>}` |
-| `POST /api/v1/admin/lightning-addresses` | `{"ark_address": "ark1…", "name": "cornercafe"}` | `Store`; `404` if no store of the brand has the address, `409` if another store has the name |
+| `POST /api/v1/admin/lightning-addresses` | `{"ark_address": "ark1…", "name": "cornercafe"}` | `Store`, `404` if no store of the brand has the Ark address, `409` if another store has the name or this store already has a different name |
 
-A reserved name cannot be taken at registration or by an owner's `PATCH`
-(`409`), on that brand's domain only. The operator assigns it, reserved or
-not. A store keeps an assigned name through later changes, but cannot move
-it onto a domain where it is reserved.
+A reservation prevents a store from claiming that name at registration
+or through the owner's `PATCH` (`409`) on that brand's domain only. The
+operator can assign a reserved or unreserved name to a store without a
+Lightning address. The operator can repeat the same assignment but cannot
+replace an existing address.
 
 ## LNURL
 

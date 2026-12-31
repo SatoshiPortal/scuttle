@@ -225,11 +225,12 @@ pub struct UpdateStore {
 	/// 1 to 64 characters.
 	name: Option<String>,
 	currency: Option<String>,
+	/// The brand can change only while the store has no Lightning address.
 	brand: Option<BrandKey>,
 	/// At most 21 million bitcoin.
 	onchain_min_sat: Option<u64>,
-	/// 1 to 64 lowercase letters, digits, `.`, `-` and `_`. An empty name
-	/// removes the Lightning address.
+	/// 1 to 64 lowercase letters, digits, `.`, `-` and `_`. Once set, the
+	/// name is permanent. You can repeat it but cannot clear it with `""`.
 	#[schema(pattern = "^[a-z0-9._-]{0,64}$")]
 	lightning_address_name: Option<String>,
 }
@@ -298,6 +299,19 @@ pub(super) fn valid_lightning_name(name: &str) -> bool {
 		&& name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+/// A payer can keep an address indefinitely. Never release it to another
+/// store. Check the locked row in case another request just set the address.
+pub(super) fn refuse_address_change(
+	store: &Store, brand: &BrandKey, name: Option<&str>,
+) -> ApiResult<()> {
+	if let Some(current) = store.lightning_address_name.as_deref() {
+		if brand != &store.brand || name.is_some_and(|n| n != current) {
+			return Err(conflict("the store's Lightning address is permanent"));
+		}
+	}
+	Ok(())
+}
+
 /// Changes the owner's store.
 #[utoipa::path(
 	patch, path = "/owner/store", tag = "owner", security(("owner_token" = [])),
@@ -306,8 +320,8 @@ pub(super) fn valid_lightning_name(name: &str) -> bool {
 		(status = 200, description = "The store", body = StoreView),
 		(status = 400, description = "A field is not valid, or posd does not serve the brand", body = ErrorBody),
 		(status = 401, description = "The token is missing, not valid, or expired", body = ErrorBody),
-		(status = 409, description = "The Lightning address name is taken or reserved on the \
-			store's domain", body = ErrorBody),
+		(status = 409, description = "The Lightning address name is taken or reserved, or the \
+			request would change or remove the store's Lightning address", body = ErrorBody),
 	),
 )]
 pub async fn update_store(
@@ -315,6 +329,16 @@ pub async fn update_store(
 	owner: Owner,
 	Json(req): Json<UpdateStore>,
 ) -> ApiResult<Json<StoreView>> {
+	let mut conn = app.db.conn().await?;
+	let tx = conn.transaction().await?;
+	let current = tx.query_one(
+		&format!("SELECT {} FROM store s WHERE s.id = $1 FOR UPDATE", STORE_COLUMNS),
+		&[&owner.store.id],
+	).await?;
+	let current = Store::from_row(&current);
+	let brand = req.brand.as_ref().unwrap_or(&current.brand);
+	refuse_address_change(&current, brand, req.lightning_address_name.as_deref())?;
+
 	let name = req.name.as_deref().map(store_name).transpose()?;
 	if let Some(c) = &req.currency {
 		check_currency(&app, c)?;
@@ -322,43 +346,26 @@ pub async fn update_store(
 	if let Some(brand) = &req.brand {
 		check_brand(&app, brand)?;
 	}
-	let ln_name = req.lightning_address_name.as_deref().map(lightning_name).transpose()?;
 	let onchain_min_sat = req.onchain_min_sat
 		.map(|v| if v <= MAX_SAT { Ok(v as i64) } else { Err(bad_request("onchain_min_sat is more than 21 million bitcoin")) })
 		.transpose()?;
-
-	let mut conn = app.db.conn().await?;
-	let tx = conn.transaction().await?;
-	// Lock the store, so two changes cannot each pass the reserved-name check
-	// against the store as it was and together end on a reserved name.
-	let current = tx.query_one(
-		&format!("SELECT {} FROM store s WHERE s.id = $1 FOR UPDATE", STORE_COLUMNS),
-		&[&owner.store.id],
-	).await?;
-	let current = Store::from_row(&current);
-	// A name reserved on the domain the store ends up on cannot be taken by
-	// a rename or a move to another brand. Keeping a name is always allowed.
-	let brand = req.brand.clone().unwrap_or_else(|| current.brand.clone());
-	let final_name = match &ln_name { Some(n) => n.clone(), None => current.lightning_address_name.clone() };
-	if let Some(n) = &final_name {
-		let unchanged = brand == current.brand && Some(n) == current.lightning_address_name.as_ref();
-		if !unchanged {
-			refuse_reserved(&tx, &brand, n).await?;
-		}
+	let ln_name = lightning_name(req.lightning_address_name.as_deref().unwrap_or_default())?;
+	// An operator can assign a reserved name. The owner can still repeat it.
+	if let (None, Some(n)) = (&current.lightning_address_name, &ln_name) {
+		refuse_reserved(&tx, brand, n).await?;
 	}
 	let row = tx.query_one(&format!("
 		UPDATE store s SET
 			name = coalesce($2, name),
 			currency = coalesce($3, currency),
 			onchain_min_sat = coalesce($4, onchain_min_sat),
-			lightning_address_name = CASE WHEN $5 THEN $6 ELSE lightning_address_name END,
-			brand = $7,
+			lightning_address_name = coalesce(lightning_address_name, $5),
+			brand = $6,
 			updated_at = NOW()
 		WHERE id = $1
 		RETURNING {}
 	", STORE_COLUMNS), &[
-		&owner.store.id, &name, &req.currency, &onchain_min_sat, &ln_name.is_some(), &ln_name.flatten(),
-		&brand.as_str(),
+		&owner.store.id, &name, &req.currency, &onchain_min_sat, &ln_name, &brand.as_str(),
 	]).await.map_err(lightning_name_taken)?;
 	tx.commit().await?;
 	Ok(Json(StoreView::new(&app, &Store::from_row(&row))))

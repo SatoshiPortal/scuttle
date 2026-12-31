@@ -77,7 +77,8 @@
         "tags": [
           "operator"
         ],
-        "summary": "Gives a store of the operator's brand a Lightning address, reserved or not.",
+        "summary": "Gives a store of the operator's brand a permanent Lightning address.",
+        "description": "The operator can assign a reserved name or repeat the current name.",
         "operationId": "assign_lightning_address",
         "requestBody": {
           "content": {
@@ -131,7 +132,7 @@
             }
           },
           "409": {
-            "description": "Another store has the name",
+            "description": "Another store has the name or this store already has a different name",
             "content": {
               "application/json": {
                 "schema": {
@@ -733,7 +734,7 @@
             }
           },
           "409": {
-            "description": "The Lightning address name is taken or reserved on the store's domain",
+            "description": "The Lightning address name is taken or reserved, or the request would change or remove the store's Lightning address",
             "content": {
               "application/json": {
                 "schema": {
@@ -2014,7 +2015,8 @@
           "brand": {
             "oneOf": [
               {
-                "$ref": "#/components/schemas/BrandKey"
+                "$ref": "#/components/schemas/BrandKey",
+                "description": "The brand can change only while the store has no Lightning address."
               },
               {
                 "type": "null"
@@ -2032,7 +2034,7 @@
               "string",
               "null"
             ],
-            "description": "1 to 64 lowercase letters, digits, `.`, `-` and `_`. An empty name\nremoves the Lightning address.",
+            "description": "1 to 64 lowercase letters, digits, `.`, `-` and `_`. Once set, the\nname is permanent. You can repeat it but cannot clear it with `\"\"`.",
             "pattern": "^[a-z0-9._-]{0,64}$"
           },
           "name": {
