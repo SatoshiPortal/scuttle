@@ -42,11 +42,15 @@ impl FeeEstimate {
 	}
 }
 
-/// Use the advertised internal rate only for a Bolt11 invoice issued by this server.
+/// The Lightning send fees for `invoice`.
+///
+/// These are the intra-Ark fees only for a BOLT11 invoice that this server
+/// issued for one of its own wallets, and only if the server has intra-Ark
+/// fees. The server is asked only in that case.
 pub(crate) async fn lightning_send_fees_for_invoice<'a>(
 	server: &mut ServerConnection, fees: &'a FeeSchedule, invoice: Option<&Invoice>,
 ) -> anyhow::Result<&'a LightningSendFees> {
-	let (Some(Invoice::Bolt11(bolt11)), Some(internal)) = (invoice, &fees.intra_ark) else {
+	let (Some(Invoice::Bolt11(bolt11)), Some(intra_ark)) = (invoice, &fees.intra_ark) else {
 		return Ok(&fees.lightning_send);
 	};
 	let req = protos::CheckLightningReceiveRequest {
@@ -54,7 +58,7 @@ pub(crate) async fn lightning_send_fees_for_invoice<'a>(
 		wait: false,
 	};
 	match server.client.check_lightning_receive(req).await {
-		Ok(resp) if resp.get_ref().invoice == bolt11.to_string() => Ok(&internal.lightning_send),
+		Ok(resp) if resp.get_ref().invoice == bolt11.to_string() => Ok(&intra_ark.lightning_send),
 		Ok(_) => Ok(&fees.lightning_send),
 		Err(status) if status.code() == tonic::Code::NotFound => Ok(&fees.lightning_send),
 		Err(status) => Err(status).context("could not determine the Lightning send fee"),
