@@ -18,7 +18,7 @@ use ark_testing::{TestContext, btc, sat};
 use ark_testing::balance::assert_balance_consistent;
 use ark_testing::daemon::captaind::{self, ArkClient};
 use ark_testing::refresh_schedule::{assert_scheduled_since, refresh_generation};
-use server_rpc::protos;
+use server_rpc::{protos, MAX_NB_MAILBOX_ARKOOR_VTXOS};
 
 /// An address that lists no delivery mechanism this bark can use is refused
 /// before the arkoor is built, so the sender keeps its funds.
@@ -49,6 +49,41 @@ async fn send_to_unsupported_delivery_is_refused() {
 	// The send never started: no action is pending and no VTXO was spent.
 	assert!(sender.pending_arkoor_sends().await.unwrap().is_empty());
 	assert_eq!(assert_balance_consistent(&sender, false).await.spendable, sat(400_000));
+}
+
+/// A payment with more destination VTXOs than the server accepts in one
+/// mailbox post arrives in full.
+#[tokio::test]
+async fn payment_over_the_mailbox_post_limit_is_delivered() {
+	let ctx = TestContext::new("bark_sdk/payment_over_the_mailbox_post_limit_is_delivered").await;
+	let nb_payments = MAX_NB_MAILBOX_ARKOOR_VTXOS + 1;
+	let srv = ctx.captaind("server").cfg(move |cfg| {
+		// The payments below build a long chain of change VTXOs.
+		cfg.max_vtxo_exit_depth = 4 * nb_payments as u16;
+	}).create().await;
+
+	let funder = ctx.bark_sdk("funder", &srv).boarded(sat(1_000_000)).create().await;
+	let sender = ctx.bark_sdk("sender", &srv).create().await;
+	let receiver = ctx.bark_sdk("receiver", &srv).create().await;
+
+	// The sender gets one VTXO or more for each payment.
+	let amount = sat(2_000);
+	let sender_address = sender.new_address().await.expect("new address");
+	for _ in 0..nb_payments {
+		funder.send_arkoor_payment(&sender_address, amount).await.expect("payment to the sender");
+	}
+	sender.sync().await;
+	let total = amount * nb_payments as u64;
+	assert_eq!(assert_balance_consistent(&sender, false).await.spendable, total);
+
+	// A payment of the full balance has a destination VTXO for each VTXO
+	// of the sender.
+	let address = receiver.new_address().await.expect("new address");
+	sender.send_arkoor_payment(&address, total).await.expect("payment of the full balance");
+
+	receiver.sync().await;
+	assert!(receiver.spendable_vtxos().await.unwrap().len() > MAX_NB_MAILBOX_ARKOOR_VTXOS);
+	assert_eq!(assert_balance_consistent(&receiver, false).await.spendable, total);
 }
 
 /// An address that lists no delivery mechanism at all is the receiver's
