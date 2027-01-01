@@ -459,7 +459,7 @@ pub(crate) async fn start_lightning_send(
 	}
 
 	let (mut server, ark_info) = wallet.require_server().await?;
-	// The server charges the intra-Ark fee when it holds the receive itself.
+	// The server charges the intra-Ark fees when it holds the receive of this invoice.
 	// Ask before reading the tip, which the HTLC expiry below is based on.
 	let fees = crate::fees::lightning_send_fees_for_invoice(&mut server, &ark_info.fees, Some(&invoice)).await?;
 	let tip = wallet.inner.chain.tip().await?;

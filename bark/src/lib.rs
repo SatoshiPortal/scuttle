@@ -1636,6 +1636,8 @@ impl Wallet {
 		Self::for_test_with_chain(network, chain, lock_manager).await
 	}
 
+	/// Same as [Self::offline_for_test_with_locks], with the given chain
+	/// source.
 	#[cfg(all(test, feature = "sqlite"))]
 	pub(crate) async fn for_test_with_chain(
 		network: Network,
