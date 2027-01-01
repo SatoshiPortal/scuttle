@@ -396,6 +396,13 @@ impl WalletAction for Offboard {
 					warn!("Offboard prepare rejected after session loss, cancelling: {:#}", error);
 					or_retry!(self, fail_offboard_movement(wallet, &self).await);
 					Advance::Failed(error)
+				} else if or_retry!(self, has_refreshed_input(wallet, offboard_vtxo_ids).await) {
+					// The server took an input in a round, which it refuses for
+					// a VTXO forfeited to an offboard. So the prior finish did
+					// not go through, and the offboard can never complete.
+					warn!("Offboard {} lost an input to a refresh, cancelling: {:#}", self.id, error);
+					or_retry!(self, fail_offboard_movement(wallet, &self).await);
+					Advance::Failed(error)
 				} else {
 					// Any other rejection (typically: inputs already spent)
 					// makes it likeliest that the prior finish DID go through
@@ -845,6 +852,20 @@ async fn finish_offboard(
 	).await.context("failed to update movement with offboard tx").retry()?;
 
 	Ok(Progress::ReadyForBroadcast { offboard_vtxo_ids, signed_offboard_tx, movement_id })
+}
+
+/// Whether a completed refresh spent any of these offboard inputs. A refresh
+/// that was booked before the offboard takes its inputs when the server issues
+/// the round, also when the offboard holds them.
+async fn has_refreshed_input(
+	wallet: &Wallet,
+	offboard_vtxo_ids: &[VtxoId],
+) -> anyhow::Result<bool> {
+	Ok(wallet.inner.db.get_all_movements().await?.iter().any(|m| {
+		m.subsystem.name == Subsystem::ROUND.as_name()
+			&& m.status == MovementStatus::Successful
+			&& m.input_vtxos.iter().any(|id| offboard_vtxo_ids.contains(id))
+	}))
 }
 
 /// Whether a server rejection of a prepare request proves the input
