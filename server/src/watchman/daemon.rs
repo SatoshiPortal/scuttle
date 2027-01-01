@@ -31,7 +31,8 @@ use crate::utils::InstrumentedLock;
 use crate::wallet::{PersistedWallet, WalletKind, MNEMONIC_FILE};
 use crate::ln::settler::HtlcSettler;
 use crate::watchman::{
-	BoardChainListener, FrontierChainListener, Watchman, WatchmanHandle, WatchmanSigner,
+	BoardChainListener, FrontierChainListener, SweepDestination, Watchman, WatchmanHandle,
+	WatchmanSigner,
 };
 
 
@@ -100,7 +101,7 @@ impl Daemon {
 
 	/// Start the server.
 	pub async fn start(cfg: Config) -> anyhow::Result<Self> {
-		let destination = super::destination::SweepDestination::from_config(&cfg)?;
+		let destination = SweepDestination::from_config(&cfg)?;
 		let seed = wallet::read_mnemonic_from_datadir(&cfg.data_dir)?.to_seed("");
 		let master_xpriv = bip32::Xpriv::new_master(cfg.network, &seed).unwrap();
 		let server_key_path = bip32::DerivationPath::from_str(SERVER_KEY_PATH).unwrap();

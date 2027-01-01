@@ -587,8 +587,8 @@ impl TestContext {
 		}
 	}
 
-	/// Import a fresh BIP84 receiving account into the test's Bitcoin Core wallet
-	/// and return its public external descriptor for watchmand.
+	/// Imports a new BIP84 account into the wallet of the test's bitcoind and
+	/// returns the public receive descriptor of the account.
 	pub fn import_sweep_descriptor(&self) -> String {
 		let core = self.bitcoind().sync_client();
 		let master = Xpriv::new_master(Network::Regtest, &rand::random::<[u8; 32]>()).unwrap();

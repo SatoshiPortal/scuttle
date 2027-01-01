@@ -936,9 +936,13 @@ pub mod watchmand {
 
 		pub bitcoind: Bitcoind,
 
-		pub sweep_address: Option<Address<NetworkUnchecked>>,
-		/// The operator's public ranged receive descriptor. Its xpub is redacted in logs.
-		pub sweep_descriptor: Option<Secret<String>>,
+		/// The address that receives the bitcoin of the VTXOs that watchmand
+		/// claims. Set this or [Config::sweep_descriptor].
+		pub sweep_address: Option<Address<NetworkUnchecked>>, // no default
+
+		/// A public ranged receive descriptor. watchmand pays each sweep to
+		/// the next address of the descriptor. Its keys are redacted in logs.
+		pub sweep_descriptor: Option<Secret<String>>, // no default
 
 		/// Path to a bitcoin address blocklist file
 		///
