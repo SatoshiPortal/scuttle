@@ -57,8 +57,9 @@ impl ExpiryPayoutFees {
 ///
 /// The server settles such a payment without Lightning: the payer's HTLC
 /// VTXOs go to the server, and the receiver claims VTXOs from the server's
-/// pool. A payer can use one to swap VTXOs that expire soon for fresh ones,
-/// so these fees should not be below the refresh fees.
+/// pool. A wallet can pay its own invoice to replace VTXOs that expire soon
+/// with VTXOs from the pool, so the sum of these two fees should not be below
+/// the refresh fee.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct IntraArkFees {
 	/// Charged to the payer in place of [FeeSchedule::lightning_send].
