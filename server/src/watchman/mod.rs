@@ -218,7 +218,8 @@ pub struct Watchman {
 	block_table: BlockTable,
 	/// fee estimator
 	fee_estimator: Arc<FeeEstimator>,
-	/// Operator destination for claims and expiry payout change.
+	/// Where the bitcoin of the claimed VTXOs goes.
+	/// The change of an expiry payout goes there too.
 	destination: SweepDestination,
 	/// Wallet used to pay fees for progress transactions.
 	watchman_wallet: InstrumentedLock<PersistedWallet>,
@@ -236,7 +237,7 @@ impl Watchman {
 		db: Db,
 		block_table: BlockTable,
 		fee_estimator: Arc<FeeEstimator>,
-		destination: impl Into<SweepDestination>,
+		destination: SweepDestination,
 		wallet: InstrumentedLock<PersistedWallet>,
 		frontier: FrontierChainListener,
 		sync_height: watch::Receiver<BlockRef>,
@@ -248,7 +249,7 @@ impl Watchman {
 			db,
 			block_table,
 			fee_estimator,
-			destination: destination.into(),
+			destination,
 			watchman_wallet: wallet,
 			frontier,
 			sync_height,
@@ -656,6 +657,8 @@ impl Watchman {
 	/// the frontier telemetry.
 	async fn scan_frontier(&self) -> anyhow::Result<FrontierWork> {
 		let frontier = self.db.read(async |t| t.get_frontier().await).await?;
+		// A VTXO leaves the frontier when its spend confirms.
+		self.destination.retain_in_progress(|id| frontier.contains_key(id));
 
 		let mut claims = Vec::new();
 		let mut progress = Vec::new();
@@ -858,13 +861,8 @@ impl Watchman {
 		vtxos: &[ServerVtxo],
 		fee_rate: FeeRate,
 	) -> anyhow::Result<()> {
-		let (index, script) = match &self.destination {
-			SweepDestination::Fixed(script) => (None, script.clone()),
-			SweepDestination::Ranged(_) => {
-				let (_, index, script) = self.db.read(async |t| self.destination.script(t, &[]).await).await?;
-				(index, script)
-			},
-		};
+		let ids = vtxos.iter().map(|v| v.id()).collect::<Vec<_>>();
+		let (_, index, script) = self.db.read(async |t| self.destination.script(t, &[], &ids).await).await?;
 		let tx = self.build_claim_tx(vtxos, fee_rate, script).await?;
 		let txid = tx.compute_txid();
 		self.broadcast_claim(vtxos, &tx, index).await?;

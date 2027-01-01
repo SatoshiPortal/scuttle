@@ -45,10 +45,13 @@ it holds the whole tree. The watchman pays the root when the spend resolves.
 
 Set one top-level option in `watchmand.toml`. With `sweep_address`, the
 operator receives every sweep at that address. With `sweep_descriptor`, the
-watchman derives successive operator addresses. Two transactions built at
-the same time can pay the same address and both proceed. This setting also
-applies to operator change on an expiry payout. Each owner still receives
-their payout at `tr(M)`.
+watchman derives successive operator addresses. A transaction that replaces
+a sweep, for example to raise its fee, pays to the address of that sweep.
+Only one of the two can confirm, so the address receives once. After a
+restart of watchmand, the first replacement of a sweep takes the next address.
+Two transactions built at the same time can pay the same address and both
+proceed. This setting also applies to operator change on an expiry payout.
+Each owner still receives their payout at `tr(M)`.
 
 Export a public receive descriptor for the server's network from a wallet
 whose spending keys you control. Use a fresh, dedicated branch with an

@@ -208,6 +208,59 @@ async fn expiry_payout_fee_bump_keeps_the_owner_output() {
 	wait_for_confirmation(&db, allocation, tip, block).await;
 }
 
+/// A fee bump that leaves change for the operator pays that change to the
+/// address of the payout that it replaces.
+#[tokio::test]
+async fn expiry_payout_fee_bump_keeps_the_operator_address() {
+	let ctx = TestContext::new("server/expiry_payout_fee_bump_keeps_the_operator_address").await;
+	let core = ctx.bitcoind().sync_client();
+	let descriptor = ctx.import_sweep_descriptor();
+	let operator_scripts = core.derive_addresses(&descriptor, Some([0, 1])).unwrap()
+		.into_iter().map(|address| address.assume_checked().script_pubkey()).collect::<Vec<_>>();
+	let srv = ctx.captaind("server").bitcoind(ctx.bitcoind_arc()).no_vtxo_pool().watchmand()
+		.cfg(|cfg| { cfg.expiry_payouts = true; cfg.vtxo_lifetime = BlockDelta::new(24); })
+		// A payout weight of 300 vB leaves change for the operator in both
+		// payouts.
+		.watchmand_cfg(move |cfg| {
+			cfg.watchman.expiry_payout_weight_vb = 300;
+			cfg.sweep_address = None;
+			cfg.sweep_descriptor = Some(descriptor.into());
+		}).create().await;
+	let paid = sat(100_000) - payout_fee(300, WATCHMAND_REGULAR_FEE_RATE_SAT_VB);
+	let (vtxo, script, _) = idle_board(&ctx, &srv, "owner", sat(100_000)).await;
+	mine_past(&ctx, &srv, vtxo.expiry_height()).await;
+	let db = Db::connect(&srv.config().postgres).await.unwrap();
+	let (allocation, first) = wait_payout(&db, vtxo.id()).await;
+	assert!(first.output.iter().any(|out| out.script_pubkey == operator_scripts[0]));
+
+	// The node now counts no fee for the payout, so the watchman replaces
+	// it. A restart of the watchman to raise its feerate would forget the
+	// operator address of the payout.
+	let fee = i64::try_from(miner_fee(&ctx, &first).await.to_sat()).unwrap();
+	let _: bool = core.call("prioritisetransaction", &[
+		first.compute_txid().to_string().into(), 0.into(), (-fee).into(),
+	]).unwrap();
+	srv.watchmand().trigger_sweep().await;
+	let replacement = async {
+		loop {
+			let share = current_share(&db, vtxo.id()).await.unwrap();
+			let tx = share.tx.unwrap();
+			if tx != first && core.get_raw_mempool().unwrap().contains(&tx.compute_txid()) {
+				break tx;
+			}
+			tokio::time::sleep(poll_interval()).await;
+		}
+	}.wait_millis(30_000).await;
+	assert!(!core.get_raw_mempool().unwrap().contains(&first.compute_txid()));
+	assert_eq!(replacement.input.len(), 1, "the expired board pays the higher fee");
+	assert_eq!(replacement.output.len(), 2);
+	assert!(replacement.output.iter().any(|out| out.script_pubkey == operator_scripts[0]));
+	assert_eq!(db.read(async |t| t.next_sweep_index().await).await.unwrap(), 1);
+	assert_eq!(payout_attempts(&db, allocation).await.len(), 2);
+
+	assert_paid(&ctx, &srv, &replacement, &script, paid).await;
+}
+
 /// A feerate estimate above the configured ceiling stops the payout.
 /// Raising the ceiling lets the same decision pay.
 #[tokio::test]

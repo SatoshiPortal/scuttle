@@ -936,9 +936,13 @@ pub mod watchmand {
 
 		pub bitcoind: Bitcoind,
 
-		pub sweep_address: Option<Address<NetworkUnchecked>>,
-		/// The operator's public ranged receive descriptor. Its xpub is redacted in logs.
-		pub sweep_descriptor: Option<Secret<String>>,
+		/// The address that receives the bitcoin of the VTXOs that watchmand
+		/// claims. Set this or [Config::sweep_descriptor].
+		pub sweep_address: Option<Address<NetworkUnchecked>>, // no default
+
+		/// A public ranged receive descriptor. watchmand pays each sweep to
+		/// the next address of the descriptor. Its keys are redacted in logs.
+		pub sweep_descriptor: Option<Secret<String>>, // no default
 
 		/// Path to a bitcoin address blocklist file
 		///
@@ -986,6 +990,7 @@ pub mod watchmand {
 		/// It also checks if all required configurations are available
 		pub fn validate(&self) -> anyhow::Result<()> {
 			self.bitcoind.validate()?;
+			crate::watchman::SweepDestination::from_config(self)?;
 			Ok(())
 		}
 
@@ -1301,6 +1306,10 @@ mod test {
 
 		// some configs are mandatory but can't be set in defaults
 		cfg.bitcoind.cookie = Some(".cookie".into());
+		cfg.validate().expect_err("no sweep destination");
+		cfg.sweep_address = Some(
+			"bcrt1p28cpcjynxvz3pyvd99wu7f5uxxkflttec6t4sxndxdsgtxksnp7q90rfcv".parse().unwrap(),
+		);
 
 		cfg.validate().expect("error validating default config");
 	}

@@ -1,9 +1,9 @@
 #
 # This is a template config file for watchmand.
 # All required values have a default value provided in this file, with two
-# exceptions: you must set sweep_address, and you must set the bitcoind
-# authentication in the [bitcoind] section (either cookie, or rpc_user and
-# rpc_pass).
+# exceptions: you must set sweep_address or sweep_descriptor, and you must set
+# the bitcoind authentication in the [bitcoind] section (either cookie, or
+# rpc_user and rpc_pass).
 # All optional values are included here but are commented out.
 #
 
@@ -14,14 +14,16 @@ data_dir = "./bark-server-watchmand"
 network = "regtest"
 
 # The address that receives the bitcoin from the VTXOs that watchmand claims.
-# watchmand does not start without it. The address must be for the network
-# set above.
+# watchmand does not start without it or sweep_descriptor. The address must be
+# for the network set above.
 #sweep_address = "<bitcoin address>"
 
 # Instead of sweep_address, a public ranged receive descriptor of your wallet.
-# watchmand then pays each sweep to the next address of the descriptor. Set
-# one of the two, not both.
-#sweep_descriptor = "tr(<account-tpub>/0/*)"
+# watchmand then pays each sweep to the next address of the descriptor. A
+# transaction that replaces a sweep keeps the address of that sweep. watchmand
+# does not store that address: after a restart, a replacement takes the next
+# address. Set one of the two, not both.
+#sweep_descriptor = "tr(<account-xpub>/0/*)"
 
 # The interval at which the SyncManager polls for new blocks
 sync_manager_block_poll_interval = "100ms"

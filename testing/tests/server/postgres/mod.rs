@@ -3081,3 +3081,27 @@ async fn expired_or_spent_board_is_not_trusted() {
 	}).await.unwrap();
 	assert!(to_trust.is_empty());
 }
+
+#[tokio::test]
+async fn watchman_sweep_index_only_goes_up() {
+	let mut ctx = TestContext::new_minimal("postgresd/watchman_sweep_index_only_goes_up").await;
+	ctx.init_central_postgres().await;
+	let postgres_cfg = ctx.new_postgres(&ctx.test_name).await;
+
+	Db::create(&postgres_cfg).await.expect("Database created");
+	let db = Db::connect(&postgres_cfg).await.expect("Connected to database");
+	let next = async || db.read(async |t| t.next_sweep_index().await).await.unwrap();
+
+	assert_eq!(next().await, 0);
+	db.write(async |t| t.advance_sweep_index(0).await).await.unwrap();
+	assert_eq!(next().await, 1);
+	// A sweep with a higher index moves the next index past it.
+	db.write(async |t| t.advance_sweep_index(4).await).await.unwrap();
+	assert_eq!(next().await, 5);
+	// A sweep with a lower index does not move the next index back.
+	db.write(async |t| t.advance_sweep_index(2).await).await.unwrap();
+	assert_eq!(next().await, 5);
+	// The last unhardened index is the last one.
+	db.write(async |t| t.advance_sweep_index((1 << 31) - 1).await).await.unwrap();
+	assert_eq!(next().await, 1 << 31);
+}

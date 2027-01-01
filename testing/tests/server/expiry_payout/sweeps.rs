@@ -71,6 +71,73 @@ async fn watchman_sweeps_to_fresh_descriptor_addresses_across_restart() {
 	core.send_raw_transaction(&signed.transaction().unwrap()).unwrap();
 }
 
+/// A replacement of a sweep pays to the address of the sweep that it
+/// replaces. The next sweep takes the next address.
+#[tokio::test]
+async fn watchman_sweep_replacement_keeps_its_descriptor_address() {
+	let ctx = TestContext::new("server/watchman_sweep_replacement_keeps_its_descriptor_address").await;
+	let core = ctx.bitcoind().sync_client();
+	let descriptor = ctx.import_sweep_descriptor();
+	let scripts = core.derive_addresses(&descriptor, Some([0, 1])).unwrap().into_iter()
+		.map(|address| address.assume_checked().script_pubkey()).collect::<Vec<_>>();
+	let srv = ctx.captaind("server").bitcoind(ctx.bitcoind_arc()).no_vtxo_pool()
+		.cfg(|cfg| cfg.vtxo_lifetime = BlockDelta::new(24))
+		.watchmand_cfg(move |cfg| {
+			cfg.sweep_address = None;
+			cfg.sweep_descriptor = Some(descriptor.into());
+			cfg.watchman.reaction_interval = Duration::from_secs(3600);
+			cfg.watchman.sweep_interval = Duration::from_secs(3600);
+		}).create().await;
+	let wm = srv.watchmand();
+	let db = Db::connect(&srv.config().postgres).await.unwrap();
+	let next_index = async || db.read(async |t| t.next_sweep_index().await).await.unwrap();
+	let wallet = ctx.bark_sdk("owner", &srv).funded(btc(1))
+		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
+	let mut claims = wm.subscribe_log::<ClaimBroadcast>();
+
+	let board = ctx.board(&wallet, &[sat(100_000)]).await.remove(0);
+	let height = u32::try_from(ctx.bitcoind().get_block_count().await).unwrap();
+	let tip = ctx.generate_blocks(board.vtxo.expiry_height().to_u32() - height).await;
+	wm.wait_for_sync_height(tip).await;
+	wm.trigger_sweep().await;
+	let first = claims.recv().wait_millis(15_000).await.expect("watchman sweep");
+	let tx = ctx.bitcoind().await_transaction(first.txid).await;
+	assert_eq!(tx.output[0].script_pubkey, scripts[0]);
+	assert_eq!(next_index().await, 1);
+
+	// The node now counts no fee for the sweep, so the next block leaves it
+	// out and the watchman replaces it. A restart of the watchman to raise
+	// its feerate would forget the address of the sweep.
+	let fee = i64::try_from(first.fee.to_sat()).unwrap();
+	let _: bool = core.call("prioritisetransaction", &[
+		first.txid.to_string().into(), 0.into(), (-fee).into(),
+	]).unwrap();
+	let tip = ctx.generate_blocks(1).await;
+	assert!(core.get_raw_mempool().unwrap().contains(&first.txid));
+	wm.wait_for_sync_height(tip).await;
+	wm.trigger_sweep().await;
+	let second = claims.recv().wait_millis(15_000).await.expect("replacement sweep");
+	assert_ne!(second.txid, first.txid);
+	let tx = ctx.bitcoind().await_transaction(second.txid).await;
+	assert!(!core.get_raw_mempool().unwrap().contains(&first.txid));
+	assert_eq!(tx.input[0].previous_output, board.vtxo.chain_anchor());
+	assert_eq!(tx.output[0].script_pubkey, scripts[0]);
+	assert_eq!(next_index().await, 1);
+	let tip = ctx.generate_blocks(1).await;
+	wm.wait_for_sync_height(tip).await;
+
+	let board = ctx.board(&wallet, &[sat(100_000)]).await.remove(0);
+	let height = u32::try_from(ctx.bitcoind().get_block_count().await).unwrap();
+	let tip = ctx.generate_blocks(board.vtxo.expiry_height().to_u32() - height).await;
+	wm.wait_for_sync_height(tip).await;
+	wm.trigger_sweep().await;
+	let third = claims.recv().wait_millis(15_000).await.expect("watchman sweep");
+	let tx = ctx.bitcoind().await_transaction(third.txid).await;
+	assert_eq!(tx.input[0].previous_output, board.vtxo.chain_anchor());
+	assert_eq!(tx.output[0].script_pubkey, scripts[1]);
+	assert_eq!(next_index().await, 2);
+}
+
 /// In expiry payout mode the watchman still confiscates and sweeps the
 /// forfeit of an offboard whose input was exited, and pays an expired board
 /// in the same pass.

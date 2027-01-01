@@ -164,6 +164,85 @@ async fn watchman_sweeps_boards() {
 	failures.assert_empty();
 }
 
+/// With a sweep descriptor, each sweep pays to the next address of the
+/// descriptor. A replacement of a sweep pays to the address of the sweep that
+/// it replaces.
+#[tokio::test]
+async fn watchman_sweeps_to_descriptor_addresses() {
+	let ctx = TestContext::new("server/watchman_sweeps_to_descriptor_addresses").await;
+	let core = ctx.bitcoind().sync_client();
+	let descriptor = ctx.import_sweep_descriptor();
+	let scripts = core.derive_addresses(&descriptor, Some([0, 1])).unwrap().into_iter()
+		.map(|address| address.assume_checked().script_pubkey()).collect::<Vec<_>>();
+	// The server uses the bitcoind of the test, so a fee change there
+	// applies to the mempool that the watchman reads.
+	let srv = ctx.captaind("server").bitcoind(ctx.bitcoind_arc()).no_vtxo_pool().cfg(|cfg| {
+		// Short, so the boards expire after few blocks.
+		cfg.vtxo_lifetime = BlockDelta::new(24);
+	}).watchmand_cfg(move |cfg| {
+		cfg.sweep_address = None;
+		cfg.sweep_descriptor = Some(descriptor.into());
+		// The watchman only acts when the test triggers it.
+		cfg.watchman.reaction_interval = Duration::from_secs(3600);
+		cfg.watchman.sweep_interval = Duration::from_secs(3600);
+	}).create().await;
+	let failures = WatchmanFailureCollector::default();
+	let wm = srv.watchmand();
+	wm.add_slog_handler(failures.clone());
+	let db = Db::connect(&srv.config().postgres).await.unwrap();
+	let next_index = async || db.read(async |t| t.next_sweep_index().await).await.unwrap();
+	let wallet = ctx.bark_sdk("bark", &srv).funded(btc(1))
+		.cfg(|cfg| cfg.daemon.manual_sync = true).create().await;
+	let mut claims = wm.subscribe_log::<ClaimBroadcast>();
+	// Boards a VTXO and mines until it expires. Returns the board UTXO.
+	let expired_board = async || {
+		let board = ctx.board(&wallet, &[sat(100_000)]).await.remove(0);
+		let height = u32::try_from(ctx.bitcoind().get_block_count().await).unwrap();
+		let tip = ctx.generate_blocks(board.expiry_height().to_u32() - height).await;
+		wm.wait_for_sync_height(tip).await;
+		wallet.get_full_vtxo(board.id()).await.unwrap().chain_anchor()
+	};
+
+	// The first sweep pays to the first address.
+	let board = expired_board().await;
+	wm.trigger_sweep().await;
+	let first = claims.recv().wait_millis(15_000).await.expect("watchman sweep");
+	let tx = ctx.bitcoind().await_transaction(first.txid).await;
+	assert_eq!(tx.output[0].script_pubkey, scripts[0]);
+	assert_eq!(next_index().await, 1);
+
+	// bitcoind now counts no fee for the sweep. The next block does not
+	// contain it, and the watchman replaces it.
+	let fee = i64::try_from(first.fee.to_sat()).unwrap();
+	let _: bool = core.call("prioritisetransaction", &[
+		first.txid.to_string().into(), 0.into(), (-fee).into(),
+	]).unwrap();
+	let tip = ctx.generate_blocks(1).await;
+	assert!(core.get_raw_mempool().unwrap().contains(&first.txid));
+	wm.wait_for_sync_height(tip).await;
+	wm.trigger_sweep().await;
+	let second = claims.recv().wait_millis(15_000).await.expect("replacement sweep");
+	assert_ne!(second.txid, first.txid);
+	let tx = ctx.bitcoind().await_transaction(second.txid).await;
+	assert!(!core.get_raw_mempool().unwrap().contains(&first.txid));
+	assert_eq!(tx.input[0].previous_output, board);
+	// The replacement keeps the address and does not take a new one.
+	assert_eq!(tx.output[0].script_pubkey, scripts[0]);
+	assert_eq!(next_index().await, 1);
+	let tip = ctx.generate_blocks(1).await;
+	wm.wait_for_sync_height(tip).await;
+
+	// The sweep of another board pays to the next address.
+	let board = expired_board().await;
+	wm.trigger_sweep().await;
+	let third = claims.recv().wait_millis(15_000).await.expect("watchman sweep");
+	let tx = ctx.bitcoind().await_transaction(third.txid).await;
+	assert_eq!(tx.input[0].previous_output, board);
+	assert_eq!(tx.output[0].script_pubkey, scripts[1]);
+	assert_eq!(next_index().await, 2);
+	failures.assert_empty();
+}
+
 #[tokio::test]
 async fn watchman_sweeps_round_vtxos() {
 	require_bark_version!(> "0.5.0");
