@@ -47,3 +47,59 @@ pub(crate) fn create_table(conn: &mut Connection) -> anyhow::Result<()> {
 	").context("failed to create the unspent VTXO table")?;
 	tx.commit().context("failed to commit the unspent VTXO table")
 }
+
+#[cfg(test)]
+mod test {
+	use rusqlite::params;
+
+	use crate::persist::sqlite::BarkConnection;
+	use crate::persist::sqlite::migrations::MigrationContext;
+
+	use super::*;
+
+	fn add_state(conn: &Connection, vtxo_id: &str, state_kind: &str) {
+		conn.execute(
+			"INSERT INTO bark_vtxo_state (vtxo_id, state_kind, state) VALUES (?1, ?2, ?3)",
+			params![vtxo_id, state_kind, b"{}"],
+		).unwrap();
+	}
+
+	fn unspent(conn: &Connection) -> Vec<String> {
+		conn.prepare("SELECT vtxo_id FROM bark_unspent_vtxo ORDER BY vtxo_id").unwrap()
+			.query_map([], |row| row.get(0)).unwrap()
+			.collect::<Result<Vec<_>, _>>().unwrap()
+	}
+
+	#[test]
+	fn migration_lists_the_unspent_vtxos_of_an_existing_wallet() {
+		let mut conn = BarkConnection::open(":memory:").unwrap();
+		MigrationContext::new().do_all_migrations(&mut conn).unwrap();
+		// Go back to the schema without the table.
+		conn.execute_batch("
+			DROP TRIGGER bark_unspent_vtxo_add;
+			DROP TRIGGER bark_unspent_vtxo_spend;
+			DROP TRIGGER bark_unspent_vtxo_delete;
+			DROP TABLE bark_unspent_vtxo;
+		").unwrap();
+
+		for id in ["held", "locked", "spent", "received_again"] {
+			conn.execute("INSERT INTO bark_vtxo (id, amount_sat) VALUES (?1, 10000)", [id]).unwrap();
+			add_state(&conn, id, "Spendable");
+		}
+		add_state(&conn, "locked", "Locked");
+		add_state(&conn, "spent", "Locked");
+		add_state(&conn, "spent", "Spent");
+		add_state(&conn, "received_again", "Spent");
+		add_state(&conn, "received_again", "Spendable");
+
+		create_table(&mut conn).unwrap();
+		assert_eq!(unspent(&conn), ["held", "locked", "received_again"]);
+
+		// The triggers follow the changes after the migration.
+		add_state(&conn, "held", "Spent");
+		add_state(&conn, "spent", "Spendable");
+		conn.execute("DELETE FROM bark_vtxo_state WHERE vtxo_id = 'locked'", ()).unwrap();
+		conn.execute("DELETE FROM bark_vtxo WHERE id = 'locked'", ()).unwrap();
+		assert_eq!(unspent(&conn), ["received_again", "spent"]);
+	}
+}
